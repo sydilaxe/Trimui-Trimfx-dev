@@ -151,12 +151,45 @@ static void pin_cores(const char *app)
  * thread's), and the audio threads above PipeWire. Wi-Fi off once the app says it's done with the
  * network (ua_wifi(0): its update check); <app>_WIFI=1 keeps it on (HI5S sync), <app>_WIFI=0 has it off
  * from the start. All put back when the app ends, however it ends */
+/* the pop-up's choices (uapanel.h), kept in audio.txt with the devices: the audio mode and the driver, read here
+ * (before ua_start knows where audio.txt is: ua_settings, else audio.txt in the working folder). A setting in the
+ * environment wins over them */
+static char pin_settings[300] = "audio.txt";
+static int set_tune = -1, set_driver = -1; /* -1 not chosen; 0 off / built-in; 1 on / the newer driver */
+static int tune_env, driver_env;           /* set by <app>_TUNE / <app>_DRIVER */
+
+void ua_settings(const char *path)
+{
+    if (path && *path) snprintf(pin_settings, sizeof pin_settings, "%s", path);
+}
+
+static void pick_choice(const char *key, const char *v)
+{
+    if (!strcmp(key, "tune")) set_tune = atoi(v) ? 1 : 0;
+    else if (!strcmp(key, "driver")) set_driver = !strcmp(v, "builtin") ? 0 : 1;
+}
+
+static void load_choices(void)
+{
+    FILE *f = fopen(pin_settings, "r");
+    if (!f) return;
+    char line[300];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *v = strchr(line, '=');
+        if (v) *v++ = 0, pick_choice(line, v);
+    }
+    fclose(f);
+}
+
 static void tune_for(const char *app)
 {
     char envn[64];
     snprintf(envn, sizeof envn, "%s_TUNE", app);
     const char *e = getenv(envn);
+    tune_env = e && *e;
     if (e && *e == '0') return;
+    if (!tune_env && set_tune == 0) return; /* off in the pop-up */
     snprintf(envn, sizeof envn, "%s_WIFI", app);
     const char *w = getenv(envn);
     TuneConfig t = {.keep_off = 0, .keep_wifi = w && *w == '1', .wifi_later = !(w && *w == '0')};
@@ -177,7 +210,9 @@ static void driver_for(const char *app)
     char envn[64];
     snprintf(envn, sizeof envn, "%s_DRIVER", app);
     const char *e = getenv(envn);
+    driver_env = e && *e;
     if (e && (!strcmp(e, "builtin") || !strcmp(e, "0"))) return;
+    if (!driver_env && set_driver == 0) return; /* the built-in one, chosen in the pop-up */
     if (!kd_guard(e && !strcmp(e, "bk"))) return;
     snprintf(envn, sizeof envn, "%s_DRIVER_KO", app);
     const char *ko = getenv(envn);
@@ -192,6 +227,7 @@ void ua_pin(const char *app)
     static int done;
     if (done) return;
     done = 1;
+    load_choices();
     pin_cores(app);
     tune_for(app);
     driver_for(app);
@@ -751,6 +787,8 @@ static void save(void)
     for (int i = 0; i < NDEVBUF; i++)
         if (devbuf[i].id[0]) fprintf(f, "buffer@%s=%d\n", devbuf[i].id, devbuf[i].frames);
     if (*dx_more && dx_more_frames > 0) fprintf(f, "periods3@%s=%d\n", dx_more, dx_more_frames);
+    if (set_tune >= 0) fprintf(f, "tune=%d\n", set_tune);
+    if (set_driver >= 0) fprintf(f, "driver=%s\n", set_driver ? "new" : "builtin");
     for (int i = 0; i < NDEVBUF; i++)
         if (autobuf[i].id[0] && autobuf[i].frames > 0) fprintf(f, "auto@%s=%d\n", autobuf[i].id, autobuf[i].frames);
     fclose(f);
@@ -773,6 +811,7 @@ static void load(void)
         else if (!strcmp(line, "in_pair")) in_pair_want = atoi(v) & (MAXCH / 2 - 1);
         else if (!strcmp(line, "out_pair")) out_pair_want = atoi(v) & (MAXCH / 2 - 1);
         else if (!strcmp(line, "buffer")) buf_user = atoi(v);
+        else if (!strcmp(line, "tune") || !strcmp(line, "driver")) pick_choice(line, v);
         else if (!strncmp(line, "periods3@", 9) && valid_buffer(atoi(v)))
             snprintf(dx_more, sizeof dx_more, "%s", line + 9), dx_more_frames = atoi(v);
         else if (!strncmp(line, "auto@", 5) && valid_buffer(atoi(v))) {
@@ -874,7 +913,9 @@ void ua_start(const UaConfig *c)
     memset(&wl, 0, sizeof wl), wl.t0 = now_ns();
     if (*pin_note) lg("AUDIO", "%s", pin_note);
     if (*tune_note()) lg("AUDIO", "audio mode: %s", tune_note());
+    else if (!tune_env && set_tune == 0) lg("AUDIO", "audio mode: off (chosen on the audio pop-up, kept in audio.txt)");
     if (*kd_note()) lg("AUDIO", "driver: %s", kd_note());
+    else if (!driver_env && set_driver == 0) lg("AUDIO", "driver: the built-in one (chosen on the audio pop-up, kept in audio.txt)");
     load();
     char envn[64];
     snprintf(envn, sizeof envn, "%s_BUFFER", cfg.app);
@@ -1102,6 +1143,7 @@ void ua_cycle_pair(int capture, int dir)
     save();
 }
 
+static void keep_buffer(int frames);
 void ua_cycle_buffer(int dir)
 {
     static const int B[8] = {0, 32, 64, 128, 256, 512, 1024, 2048};
@@ -1109,7 +1151,22 @@ void ua_cycle_buffer(int dir)
     for (int i = 0; i < 8; i++) if (B[i] == buf_user) k = i;
     k += dir;
     if (k < 0 || k > 7) return; /* the ends: AUTO and 2048 (no wrapping round from AUTO to 2048) */
-    buf_user = B[k];
+    keep_buffer(B[k]);
+    reopen(buf_user ? "the buffer was set" : "the buffer is AUTO");
+}
+
+/* A on the pop-up's BUFFER: the buffer running now (AUTO's, grown after dropouts) kept as this interface's,
+ * so the next start begins with one that works */
+void ua_keep_buffer(void)
+{
+    if (buf_user == buffer) return;
+    keep_buffer(buffer);
+    reopen("the buffer was kept");
+}
+
+static void keep_buffer(int frames)
+{
+    buf_user = frames;
     buffer = buf_user ? buf_user : 256;
     matched_period = 0;
     /* kept for this interface (by its card id), so each interface comes back with its own */
@@ -1129,7 +1186,6 @@ void ua_cycle_buffer(int dir)
     } else
         buf_global = buf_user;
     save();
-    reopen(buf_user ? "the buffer was set" : "the buffer is AUTO");
 }
 
 void ua_status(UaStatus *s)
@@ -1168,3 +1224,38 @@ void ua_status(UaStatus *s)
         s->native = dx_native(), s->resampling = dx_resampling();
     }
 }
+
+/* ---------------------------------------------------------------- the pop-up's (uapanel.h) */
+int ua_tune_state(void) { return tune_on(); }
+int ua_tune_next(void) { return set_tune >= 0 ? set_tune : 1; }
+int ua_tune_forced(void) { return tune_env; }
+/* off: put back now (the keeper does it); on: from the next start (the keeper is forked before the app's threads
+ * start, never under them). Kept in audio.txt */
+void ua_set_tune(int on)
+{
+    set_tune = on ? 1 : 0;
+    if (!on && tune_on()) {
+        tune_stop();
+        lg("AUDIO", "audio mode off (the pop-up): the processor, interrupts and Wi-Fi put back");
+    }
+    save();
+}
+
+int ua_driver_state(void) { return kdrv_on; }
+int ua_driver_next(void) { return (set_driver >= 0 ? set_driver : 1) && !kd_blocked(); }
+int ua_driver_forced(void) { return driver_env; }
+int ua_driver_blocked(void) { return kd_blocked(); }
+/* from the next start (the interfaces aren't moved under the running audio). On also forgets driver-off.txt: the
+ * user asked to try it again */
+void ua_set_driver(int on)
+{
+    set_driver = on ? 1 : 0;
+    if (on && kd_blocked()) {
+        kd_forget();
+        lg("AUDIO", "driver: driver-off.txt deleted (the pop-up): the newer driver again from the next start");
+    }
+    save();
+}
+
+int ua_wifi_state(void) { return tune_wifi_state(); }
+int ua_no_input(void) { return cfg.no_input; }

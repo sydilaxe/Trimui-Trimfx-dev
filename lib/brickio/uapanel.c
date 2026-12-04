@@ -1,0 +1,266 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The audio pop-up (part of brickio): see uapanel.h */
+#include "uapanel.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "usbaudio.h"
+
+/* ---------------------------------------------------------------- MENU */
+static int menu_down, menu_combo, menu_opened, menu_closing;
+static unsigned menu_at;
+
+int uap_menu_press(unsigned now_ms)
+{
+    menu_down = 1, menu_combo = 0, menu_opened = 0, menu_at = now_ms;
+    menu_closing = 0;
+    if (uap_is_open()) { /* MENU closes the pop-up, and its release isn't a tap */
+        uap_open(0);
+        menu_closing = 1;
+    }
+    return UAP_MENU_NONE;
+}
+
+int uap_menu_release(unsigned now_ms)
+{
+    int tap = menu_down && !menu_combo && !menu_opened && !menu_closing && now_ms - menu_at < UAP_HOLD_MS;
+    menu_down = 0, menu_closing = 0;
+    return tap ? UAP_MENU_QUIT : UAP_MENU_NONE;
+}
+
+int uap_menu_tick(unsigned now_ms)
+{
+    if (!menu_down || menu_combo || menu_opened || menu_closing || now_ms - menu_at < UAP_HOLD_MS) return UAP_MENU_NONE;
+    menu_opened = 1;
+    uap_open(1);
+    return UAP_MENU_OPEN;
+}
+
+void uap_menu_combo(void)
+{
+    if (menu_down) menu_combo = 1;
+}
+
+int uap_menu_held(void) { return menu_down; }
+
+/* ---------------------------------------------------------------- the rows */
+enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_APP };
+#define MAXROWS 40
+static const UapRow *app_rows;
+static int napp;
+static const char *app_heading = "", *app_name = "";
+static int open_, sel; /* sel: an index into the rows shown */
+
+void uap_set_rows(const char *heading, const UapRow *rows, int n)
+{
+    app_heading = heading ? heading : "", app_rows = rows, napp = rows ? n : 0;
+}
+void uap_set_title(const char *name) { app_name = name ? name : ""; }
+int uap_is_open(void) { return open_; }
+void uap_open(int on) { open_ = on, sel = 0; } /* from the top each time */
+void uap_toggle(void) { uap_open(!open_); }
+
+/* the rows shown now: brickio's that apply, then the app's (R_APP + i) */
+static int rows_now(int *ids)
+{
+    UaStatus s;
+    ua_status(&s);
+    int n = 0, in = !ua_no_input();
+    ids[n++] = R_OUT;
+    if (in) ids[n++] = R_IN;
+    if (s.out_ch > 2) ids[n++] = R_OUTPAIR;
+    if (in && s.in_ch > 2) ids[n++] = R_INPAIR;
+    ids[n++] = R_BUFFER;
+    if (in) ids[n++] = R_LATENCY;
+    ids[n++] = R_MODE;
+    ids[n++] = R_DRIVER;
+    if (ua_wifi_state() >= 0) ids[n++] = R_WIFI;
+    for (int i = 0; i < napp && n < MAXROWS; i++) ids[n++] = R_APP + i;
+    return n;
+}
+
+static const char *label(int id)
+{
+    static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "BUFFER", "LATENCY", /* as HI5's */
+                                    "AUDIO MODE", "DRIVER", "WI-FI"};
+    return id >= R_APP ? app_rows[id - R_APP].label : l[id];
+}
+
+static void value(int id, char *v, int n)
+{
+    UaStatus s;
+    ua_status(&s);
+    float ms;
+    switch (id) {
+    case R_OUT:
+    case R_IN: {
+        int au = id == R_IN ? s.in_auto : s.out_auto;
+        const char *nm = id == R_IN ? s.in_name : s.out_name;
+        snprintf(v, (size_t)n, "%s%s", au ? "AUTO: " : "", *nm ? nm : "none");
+        break;
+    }
+    case R_OUTPAIR:
+    case R_INPAIR: {
+        int ch = id == R_INPAIR ? s.in_ch : s.out_ch, pr = id == R_INPAIR ? s.in_pair : s.out_pair;
+        snprintf(v, (size_t)n, "%d-%d of %d", pr * 2 + 1, pr * 2 + 2, ch);
+        break;
+    }
+    case R_BUFFER:
+        snprintf(v, (size_t)n, "%s%d frames  %.1f ms%s", s.buffer_auto ? "AUTO  " : "", s.buffer,
+                 (float)s.buffer * 1000.f / (float)(s.rate > 0 ? s.rate : 48000), s.buffer_auto ? "  (A: keep)" : "");
+        break;
+    case R_LATENCY: {
+        int r = ua_latency_result(&ms);
+        if (r == 2) snprintf(v, (size_t)n, "%.1f ms round trip  (A: again)", ms);
+        else snprintf(v, (size_t)n, "%s", r == 1 ? "listening..." : r == -1 ? "nothing came back (A: again)" : "A: out to in, by a cable");
+        break;
+    }
+    case R_MODE: {
+        int now = ua_tune_state(), next = ua_tune_next();
+        if (ua_tune_forced()) snprintf(v, (size_t)n, "%s  (set in launch.sh)", now ? "ON" : "OFF");
+        else if (now == next) snprintf(v, (size_t)n, "%s", now ? "ON" : "OFF");
+        else snprintf(v, (size_t)n, "%s  (%s from the next start)", now ? "ON" : "OFF", next ? "ON" : "OFF");
+        break;
+    }
+    case R_DRIVER: {
+        int now = ua_driver_state(), next = ua_driver_next();
+        const char *nw = now ? "NEW" : "BUILT-IN";
+        if (ua_driver_forced()) snprintf(v, (size_t)n, "%s  (set in launch.sh)", nw);
+        else if (ua_driver_blocked()) snprintf(v, (size_t)n, "%s  (off after a crash: > to retry)", nw);
+        else if (now == next) snprintf(v, (size_t)n, "%s", nw);
+        else snprintf(v, (size_t)n, "%s  (%s from the next start)", nw, next ? "NEW" : "BUILT-IN");
+        break;
+    }
+    case R_WIFI: snprintf(v, (size_t)n, "%s", ua_wifi_state() ? "ON" : "OFF  (the audio mode's)"); break;
+    default:
+        if (id >= R_APP && app_rows[id - R_APP].value) app_rows[id - R_APP].value(v, n, app_rows[id - R_APP].ud);
+        else v[0] = 0;
+    }
+}
+
+static void adjust(int id, int dir)
+{
+    switch (id) {
+    case R_OUT: ua_cycle_device(0, dir); break;
+    case R_IN: ua_cycle_device(1, dir); break;
+    case R_OUTPAIR: ua_cycle_pair(0, dir); break;
+    case R_INPAIR: ua_cycle_pair(1, dir); break;
+    case R_BUFFER: ua_cycle_buffer(dir); break;
+    case R_MODE: if (!ua_tune_forced()) ua_set_tune(dir > 0); break;
+    case R_DRIVER: if (!ua_driver_forced()) ua_set_driver(dir > 0); break;
+    case R_WIFI: ua_wifi(dir > 0); break;
+    default:
+        if (id >= R_APP && app_rows[id - R_APP].adjust) app_rows[id - R_APP].adjust(dir, app_rows[id - R_APP].ud);
+    }
+}
+
+static void press(int id)
+{
+    if (id == R_LATENCY) ua_latency_test();
+    else if (id == R_BUFFER) ua_keep_buffer();
+    else if (id == R_MODE) { if (!ua_tune_forced()) ua_set_tune(!ua_tune_next()); }
+    else if (id == R_DRIVER) { if (!ua_driver_forced()) ua_set_driver(!ua_driver_next()); }
+    else if (id == R_WIFI) ua_wifi(!ua_wifi_state());
+    else if (id >= R_APP && app_rows[id - R_APP].press) app_rows[id - R_APP].press(app_rows[id - R_APP].ud);
+    else adjust(id, 1);
+}
+
+int uap_button(int b)
+{
+    if (!open_) return 0;
+    int ids[MAXROWS], n = rows_now(ids);
+    if (sel >= n) sel = n - 1;
+    if (sel < 0) sel = 0;
+    switch (b) {
+    case UAP_UP: sel = (sel + n - 1) % n; break;
+    case UAP_DOWN: sel = (sel + 1) % n; break;
+    case UAP_LEFT:
+    case UAP_Y: adjust(ids[sel], -1); break;
+    case UAP_RIGHT:
+    case UAP_X: adjust(ids[sel], 1); break;
+    case UAP_A: press(ids[sel]); break;
+    case UAP_B:
+    case UAP_MENU: open_ = 0; break;
+    }
+    return 1;
+}
+
+/* ---------------------------------------------------------------- drawing */
+static void put(const UapDraw *d, int x, int y, const char *s, int maxc, unsigned rgb)
+{
+    char b[160];
+    if (maxc <= 0) return;
+    if (maxc > (int)sizeof b - 1) maxc = (int)sizeof b - 1;
+    snprintf(b, (size_t)maxc + 1, "%s", s);
+    d->text(x, y, b, rgb, d->ud);
+}
+
+static void status_lines(char l[3][160])
+{
+    UaStatus s;
+    ua_status(&s);
+    float ms;
+    const char *path = s.duplex ? (s.have_input ? "DUPLEX" : "PLAYBACK") : s.direct_out ? "DIRECT" : "SHARED";
+    snprintf(l[0], 160, "%s%s%s  %s ~%.1f ms  driver %s", path, s.native ? " NATIVE" : "", s.resampling ? " RESAMPLED" : "",
+             s.have_input ? "round trip" : "out", s.latency_ms, ua_driver_state() ? "NEW" : "BUILT-IN");
+    snprintf(l[1], 160, "%s", *s.hw_out ? s.hw_out : "(the hardware's format: not open)");
+    int lt = ua_latency_result(&ms);
+    char meas[40] = "";
+    if (lt == 2) snprintf(meas, sizeof meas, "  measured %.1f ms", ms);
+    snprintf(l[2], 160, "dropouts %u  underruns %u  reopens %u  RT %s%s", s.dropouts, s.underruns, s.reopens,
+             s.rt > 0 ? "on" : s.rt < 0 ? "REFUSED" : "-", meas);
+}
+
+void uap_draw(const UapDraw *d, int x, int y, int w, int h)
+{
+    if (!open_ || !d || !d->fill || !d->text || d->cw <= 0 || d->lh <= 0) return;
+    int ids[MAXROWS], n = rows_now(ids);
+    if (sel >= n) sel = n - 1;
+    if (sel < 0) sel = 0;
+    int cw = d->cw, lh = d->lh, pad = cw;
+    int heads = napp > 0 ? 1 : 0;
+    /* the box: title, the rows (and the app's heading), a gap, three status lines, the hint */
+    int bw = 60 * cw + 2 * pad, need = (n + heads + 6) * lh + 2 * pad;
+    if (bw > w - 2 * cw) bw = w - 2 * cw;
+    int vis = n; /* rows that fit, scrolled to keep the selection in view */
+    int bh = need;
+    if (bh > h - 2 * lh) {
+        bh = h - 2 * lh;
+        vis = (bh - 2 * pad) / lh - heads - 6;
+        if (vis < 1) vis = 1;
+    }
+    int top = 0;
+    if (sel >= vis) top = sel - vis + 1;
+    int bx = x + (w - bw) / 2, by = y + (h - bh) / 2;
+    if (d->shade) d->fill(x, y, w, h, d->shade, d->ud);
+    d->fill(bx - 2, by - 2, bw + 4, bh + 4, d->frame, d->ud);
+    d->fill(bx, by, bw, bh, d->box, d->ud);
+    int cols = (bw - 2 * pad) / cw, lc = cols * 2 / 5, vc = cols - lc - 1;
+    int tx = bx + pad, ty = by + pad;
+    char t[160];
+    snprintf(t, sizeof t, "AUDIO%s%s", *app_name ? "  -  " : "", app_name);
+    put(d, tx, ty, t, cols, d->title);
+    ty += lh;
+    d->fill(tx, ty - lh / 4, bw - 2 * pad, 1, d->frame, d->ud);
+    for (int i = top; i < n && i < top + vis; i++) {
+        if (ids[i] == R_APP && *app_heading) { /* the app's own, under its heading */
+            put(d, tx, ty, app_heading, cols, d->accent);
+            ty += lh;
+        }
+        if (i == sel) d->fill(bx + 2, ty - 1, bw - 4, lh, d->sel, d->ud);
+        char v[160];
+        value(ids[i], v, sizeof v);
+        put(d, tx, ty, label(ids[i]), lc, i == sel ? d->fg : d->dim);
+        put(d, tx + (lc + 1) * cw, ty, v, vc, i == sel ? d->fg : d->dim);
+        ty += lh;
+    }
+    if (top + vis < n) put(d, bx + bw - pad - cw, ty - lh, "v", 1, d->dim);
+    ty += lh / 2;
+    char l[3][160];
+    status_lines(l);
+    UaStatus s;
+    ua_status(&s);
+    for (int k = 0; k < 3; k++, ty += lh) put(d, tx, ty, l[k], cols, k == 2 && (s.dropouts || s.rt < 0) ? d->warn : d->dim);
+    put(d, tx, by + bh - pad - lh + 2, "up/down choose  left/right change  A test / toggle  B close", cols, d->dim);
+}

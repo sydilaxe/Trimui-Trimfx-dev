@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The audio pop-up (part of brickio): the sound settings every app shares, the same in every app, over
+ * whatever page is showing. Opened by holding MENU (a tap still quits, as before); B or MENU closes it.
+ *
+ * The rows, named as HI5's AUDIO pop-up names them:
+ *   OUTPUT / INPUT      the device: AUTO (a USB interface first) or one by name; kept in audio.txt
+ *   OUT CH / IN CH      the pair of a multichannel interface (shown when it has more than two)
+ *   BUFFER              AUTO or 32 .. 2048 frames: the latency, kept for each interface
+ *   LATENCY             A: the round trip measured, with a cable from the output to the input
+ *   AUDIO MODE          the processor at full speed, interrupts off the audio cores (tune.h): off now, on from
+ *                       the next start
+ *   DRIVER              the newer USB audio driver or the kernel's own (kdrv.h), from the next start
+ *   WI-FI               on / off, where the audio mode may turn it off (not an app that keeps it)
+ *   the app's own rows  under its own heading (RadioScan: its live input's hum filter, gate ...)
+ * and below them what runs: the path, the hardware's format and period, the latency (estimated or measured),
+ * dropouts, underruns, real-time priority.
+ *
+ * Nothing of the app's drawing: it gives two functions (fill a rectangle, draw a line of text in its own font)
+ * and its colours, and the pop-up lays itself out in the area it's given. Nothing of its input either: the app
+ * passes its buttons as UAP_* while the pop-up is open, and MENU's presses and releases always.
+ * Main thread only. */
+#pragma once
+
+/* the buttons the pop-up uses */
+enum { UAP_UP, UAP_DOWN, UAP_LEFT, UAP_RIGHT, UAP_A, UAP_B, UAP_X, UAP_Y, UAP_L1, UAP_R1, UAP_MENU };
+
+/* how the app draws: rgb as 0xRRGGBB */
+typedef struct {
+    void (*fill)(int x, int y, int w, int h, unsigned rgb, void *ud);
+    void (*text)(int x, int y, const char *s, unsigned rgb, void *ud);
+    int cw, lh;  /* a character's width and a row's height, in pixels (the font's line and a little air) */
+    unsigned shade;  /* drawn over the whole area behind the box (0: nothing; the page stays as it is) */
+    unsigned box, frame, title, fg, dim, sel, accent, warn;
+    void *ud;
+} UapDraw;
+
+/* a row of the app's own, after brickio's */
+typedef struct {
+    const char *label;
+    void (*value)(char *buf, int n, void *ud);
+    void (*adjust)(int dir, void *ud); /* left / right (A, when there's no press) */
+    void (*press)(void *ud);           /* A, or NULL */
+    void *ud;
+} UapRow;
+/* the app's rows (kept by pointer: static storage), under heading; n 0: none */
+void uap_set_rows(const char *heading, const UapRow *rows, int n);
+/* the app's name, in the title ("AUDIO  -  Columbia Street") */
+void uap_set_title(const char *app_name);
+
+/* MENU: hold it UAP_HOLD_MS to open the pop-up; a tap is the app's (quit), on release */
+#define UAP_HOLD_MS 500
+enum { UAP_MENU_NONE, UAP_MENU_QUIT, UAP_MENU_OPEN };
+int uap_menu_press(unsigned now_ms);   /* MENU went down (while open: closes it) */
+int uap_menu_release(unsigned now_ms); /* MENU let go: UAP_MENU_QUIT for a tap with nothing else pressed */
+int uap_menu_tick(unsigned now_ms);    /* each frame: UAP_MENU_OPEN once, when MENU has been held long enough */
+void uap_menu_combo(void);             /* another button while MENU is held: the app's MENU combo, not a tap
+                                        * or a hold */
+int uap_menu_held(void);               /* MENU is down (for an app's own MENU + button combos) */
+
+int uap_is_open(void);
+void uap_open(int on);
+void uap_toggle(void); /* an app's own combo as well (HI5: R2 + SELECT): opens it, or closes it */
+/* while open: every button is the pop-up's (1). Up / down a row, left / right (or Y / X) changes it, A presses
+ * it; B or MENU closes it */
+int uap_button(int b);
+/* the box, centred in the area (x, y, w, h) */
+void uap_draw(const UapDraw *d, int x, int y, int w, int h);
+/* the footer's hint for the app's own help text: "hold MENU: audio" */
+#define UAP_HINT "hold MENU: audio"

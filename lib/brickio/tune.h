@@ -33,5 +33,7 @@ void tune_stop(void);
 int tune_on(void);
 /* Wi-Fi off (0) or on again (1), now; nothing if it's kept or was off when the audio mode started */
 void tune_wifi(int on);
+/* -1: not the audio mode's to change (kept, was off, or no audio mode); 0 off now; 1 on */
+int tune_wifi_state(void);
 /* what was done, one line, for the log: "governor performance (was ondemand) on 1 of 1, ..." */
 const char *tune_note(void);
