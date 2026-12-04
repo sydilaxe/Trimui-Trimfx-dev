@@ -24,12 +24,20 @@ typedef struct {
     void (*log)(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     /* new in brickio 0.1, last so that older initialisers still line up (0 keeps the old behaviour) */
     int rate;          /* frames a second (0: 48000): the interface must run it, no resampling */
+    /* new in brickio 0.3, last as well (0 keeps the old behaviour) */
+    int resample;      /* 1: an interface that can't run the rate is converted by ALSA's rate plugin here,
+                        * on the direct path, rather than failing (the caller's fallback, two streams
+                        * through the same plugin, adds a cushion) */
+    int native;        /* 1: hw: in the interface's own integer format (S32 / S24_3 / S24 / S16), converted
+                        * here, no plug layer; plughw as before when the interface won't (the rate) */
 } DxConfig;
 
 /* opens, configures and starts; 0 on success (why not in err otherwise) */
 int dx_start(const DxConfig *c, char *err, int n);
 void dx_stop(void);
 int dx_alive(void);           /* the thread is running (0 once the device has gone) */
+int dx_native(void);          /* running on hw: in the interface's own format */
+int dx_resampling(void);      /* ALSA converting the rate (the interface can't run it) */
 int dx_frames(void);          /* the period the interface gave */
 unsigned dx_xruns(void);      /* periods missed since dx_start */
 unsigned dx_periods_done(void);

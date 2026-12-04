@@ -683,6 +683,7 @@ static void log_input(void)
  * goes on underneath); A downloads it and swaps the files in, keeping the presets, state, MIDI map
  * and log; the app then quits with RELAUNCH_STATUS and launch.sh starts the new version. */
 static int upd_auto, upd_tries, upd_asked, upd_open, upd_net;
+static int upd_wifi; /* brickio's audio mode: 0 Wi-Fi on for the check, 1 handed over (off), 2 wanted back */
 static Uint32 upd_next, relaunch_at;
 
 static void upd_net_init(void)
@@ -709,6 +710,13 @@ static void update_watch(Uint32 now)
         update_check_start();
     }
     if (u->state == UP_AVAILABLE && !upd_asked) upd_asked = upd_open = 1;
+    /* the check has answered (or won't be made, or gave up), and no prompt is up: brickio's audio mode
+     * turns Wi-Fi off from here, for steadier audio (TFX_WIFI=1 keeps it on) */
+    if (!upd_wifi && (!upd_auto || u->state == UP_CURRENT || (u->state == UP_CHECK_FAILED && upd_tries >= 5) ||
+                      (u->state == UP_AVAILABLE && !upd_open))) {
+        upd_wifi = 1;
+        ua_wifi(0);
+    }
     if (u->state == UP_INSTALLED && !relaunch_at) {
         perf_log("UPDATE", "v%s installed, restarting", u->latest);
         relaunch_at = now + 1200; /* long enough to read "restarting" */
@@ -717,12 +725,25 @@ static void update_watch(Uint32 now)
     if (relaunch_at && (Sint32)(now - relaunch_at) >= 0) running = 0;
 }
 
+/* asked to check or install with Wi-Fi handed to the audio mode: on again for the rest of the run, and
+ * the press waits for it to connect (1) */
+static int upd_wifi_back(void)
+{
+    if (upd_wifi != 1) return 0;
+    upd_wifi = 2;
+    ua_wifi(1);
+    perf_log("UPDATE", "Wi-Fi on again for the update (off for the audio mode until now)");
+    toast("WI-FI COMING BACK ON: TRY AGAIN IN A FEW SECONDS");
+    return 1;
+}
+
 /* SETUP > UPDATES: A checks now, or opens the prompt when a release is waiting */
 static void update_row_a(void)
 {
     const UpdateStatus *u = update_status();
     if (u->state == UP_AVAILABLE || u->state == UP_FAILED) { overlay = OV_NONE; upd_open = 1; return; }
     if (u->state == UP_CHECKING || u->state == UP_INSTALLING || u->state == UP_INSTALLED) return;
+    if (upd_wifi_back()) return;
     upd_net_init();
     upd_asked = 0;
     update_check_start();
@@ -734,7 +755,10 @@ static void update_button(BiButton b)
 {
     const UpdateStatus *u = update_status();
     if (u->state == UP_INSTALLING || u->state == UP_INSTALLED) return;
-    if (b == BI_A && (u->state == UP_AVAILABLE || u->state == UP_FAILED)) { update_install_start(app_dir); return; }
+    if (b == BI_A && (u->state == UP_AVAILABLE || u->state == UP_FAILED)) {
+        if (!upd_wifi_back()) update_install_start(app_dir);
+        return;
+    }
     if (b == BI_B || b == BI_MENU) {
         upd_open = 0;
         if (u->state == UP_AVAILABLE) toast("v%s: SETUP > UPDATES WHEN YOU WANT IT", u->latest);

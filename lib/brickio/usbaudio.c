@@ -18,10 +18,15 @@
 
 #include "aring.h"
 #include "duplex.h"
+#include "tune.h"
+#include "kdrv.h"
+#include "rtsys.h"
 
 static int rate_hz = 48000; /* UaConfig.rate */
 #define RATE rate_hz
-#define MAXCH 8
+#define MAXCH 32  /* the direct path: every channel an interface has (an 18-in one's pairs past 4) */
+#define SDLCH 8   /* SDL2's most */
+#define NEW_DRIVER "snd-usb-audio-bk"
 #define MAXFR 4096
 
 static UaConfig cfg;
@@ -34,6 +39,12 @@ static int buf_user;                          /* 0 AUTO, else frames */
 #define NDEVBUF 8
 static struct { char id[48]; int frames; } devbuf[NDEVBUF]; /* a buffer chosen for one interface (by card id) */
 static int env_buffer;                        /* <app>_BUFFER: fixed for every interface */
+/* AUTO on the direct path (DUPLEX / PLAYBACK) starts at the lowest buffer, 64 frames, and an interface that
+ * can't keep up grows from there; where it settled is kept for that card (audio.txt "auto@<card>=") so the
+ * next start begins there with no dropouts. Choosing AUTO again in SETUP forgets it. The SDL path starts at
+ * 256 as before */
+#define DX_AUTO 64
+static struct { char id[48]; int frames; } autobuf[NDEVBUF];
 static int buffer = 256;                      /* frames, now */
 static atomic_int in_ch = 2, out_ch = 2, in_pair, out_pair, in_block = 256, have_in, guard;
 static atomic_int rt_out, rt_in;              /* 0 not yet, 1 on, -1 refused */
@@ -62,6 +73,14 @@ static int dx_win_armed; /* 0 for the first 3 s after opening: a reopen's own mi
 static char duplex_failed[48];                /* a card it failed on: the SDL path for it */
 static unsigned dx_seen_xruns;
 static Uint32 dx_held_at; /* when to log what DUPLEX really holds (0: done) */
+/* the system around the audio (rtsys.h), each off by a setting: <app>_MLOCK=0 (2: new mappings too),
+ * <app>_NOIDLE=0, <app>_USBPM=0, <app>_IRQ=0; and the direct path's <app>_RESAMPLE=0, <app>_NATIVE=1 */
+static int mlock_mode = 1, noidle_on = 1, usbpm_on = 1, irq_on = 1, resample_on = 1, native_want;
+static int noidle_fd = -1;
+static RtsIrq irq_saved;
+static int tuned_card = -1;
+static char mem_note[96];
+static void tune_card(const char *dev);
 
 static void lg(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void lg(const char *tag, const char *fmt, ...)
@@ -85,7 +104,8 @@ static uint64_t now_ns(void)
 static void go_realtime(atomic_int *flag, int prio, int core)
 {
     if (atomic_load_explicit(flag, memory_order_relaxed)) return;
-    struct sched_param sp = {.sched_priority = prio};
+    /* the audio mode: above MustardOS's PipeWire (88), which otherwise can take the core from us */
+    struct sched_param sp = {.sched_priority = prio + (tune_on() ? 10 : 0)};
     atomic_store(flag, pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0 ? 1 : -1);
     if (core >= 0) { /* a core of its own: neither the screen nor the other audio thread makes it wait */
         cpu_set_t set;
@@ -101,14 +121,15 @@ static void go_realtime(atomic_int *flag, int prio, int core)
  * effects at small buffers: the capture side overran, and an interface whose playback follows its
  * capture (implicit feedback) slowed its output too */
 static char pin_note[160]; /* logged once the log is set up (ua_start) */
-void ua_pin(const char *app)
+static void pin_cores(const char *app)
 {
-    static int done;
-    if (done) return;
-    done = 1;
     char envn[64];
-    snprintf(envn, sizeof envn, "%s_PIN", app);
+    snprintf(envn, sizeof envn, "%s_MLOCK", app);
     const char *e = getenv(envn);
+    mlock_mode = e && *e ? atoi(e) : 1;
+    if (mlock_mode) rts_lock_memory(mlock_mode >= 2, mem_note, sizeof mem_note);
+    snprintf(envn, sizeof envn, "%s_PIN", app);
+    e = getenv(envn);
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if ((e && *e == '0') || n < 3) return;
     /* <app>_CORES=out,in chooses them (an app with threads of its own to place: see ua_cores) */
@@ -123,6 +144,57 @@ void ua_pin(const char *app)
     out_core = oc, in_core = ic;
     snprintf(pin_note, sizeof pin_note, "output thread on core %d, input thread on core %d, the rest on the others (%s_PIN=0 turns this off)",
              out_core, in_core, app);
+}
+
+/* the audio mode (tune.c), on unless <app>_TUNE=0, for as long as the app runs: the processor at full
+ * speed, every interrupt but USB's off both audio cores (rtsys.h puts the USB controller's on the input
+ * thread's), and the audio threads above PipeWire. Wi-Fi off once the app says it's done with the
+ * network (ua_wifi(0): its update check); <app>_WIFI=1 keeps it on (HI5S sync), <app>_WIFI=0 has it off
+ * from the start. All put back when the app ends, however it ends */
+static void tune_for(const char *app)
+{
+    char envn[64];
+    snprintf(envn, sizeof envn, "%s_TUNE", app);
+    const char *e = getenv(envn);
+    if (e && *e == '0') return;
+    snprintf(envn, sizeof envn, "%s_WIFI", app);
+    const char *w = getenv(envn);
+    TuneConfig t = {.keep_off = 0, .keep_wifi = w && *w == '1', .wifi_later = !(w && *w == '0')};
+    if (out_core >= 0) t.keep_off |= 1u << out_core;
+    if (in_core >= 0) t.keep_off |= 1u << in_core;
+    tune_start(&t);
+}
+
+/* the newer USB audio driver (kdrv.h, kmod/snd-usb-audio-bk), on unless <app>_DRIVER=builtin: loaded
+ * from the file the app ships (<app>_DRIVER_KO, else snd-usb-audio-bk.ko in the working folder) and
+ * every USB audio interface moved to it, before SDL lists the devices; again after each hot-plug
+ * (ua_event). Refused (not TrimUI's 4.9 kernel, no file): the built-in driver, as before, and the log
+ * says why. The safety net (kd_guard): a run with it that didn't end cleanly turns it off for this app
+ * (driver-off.txt) until the file is deleted, or <app>_DRIVER=bk */
+static int kdrv_on;
+static void driver_for(const char *app)
+{
+    char envn[64];
+    snprintf(envn, sizeof envn, "%s_DRIVER", app);
+    const char *e = getenv(envn);
+    if (e && (!strcmp(e, "builtin") || !strcmp(e, "0"))) return;
+    if (!kd_guard(e && !strcmp(e, "bk"))) return;
+    snprintf(envn, sizeof envn, "%s_DRIVER_KO", app);
+    const char *ko = getenv(envn);
+    if (kd_load(ko && *ko ? ko : NULL) == 0) kdrv_on = 1, kd_take();
+    else kd_guard_clear(); /* nothing loaded: nothing to guard */
+}
+
+void ua_wifi(int on) { tune_wifi(on); }
+
+void ua_pin(const char *app)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    pin_cores(app);
+    tune_for(app);
+    driver_for(app);
 }
 
 int ua_cores(int *out, int *in)
@@ -395,7 +467,7 @@ static int read_hw(int card, int capture, char *out, int n, int *period)
     return ok;
 }
 
-static int valid_buffer(int b) { return b == 64 || b == 128 || b == 256 || b == 512 || b == 1024 || b == 2048; }
+static int valid_buffer(int b) { return b == 32 || b == 64 || b == 128 || b == 256 || b == 512 || b == 1024 || b == 2048; }
 
 /* ---------------------------------------------------------------- choosing and opening */
 static const char *pick(int capture)
@@ -463,9 +535,11 @@ static void open_out(const char *name)
     if (out_dev) SDL_CloseAudioDevice(out_dev), out_dev = 0;
     atomic_store(&rt_out, 0);
     char rates[96];
+    if (!buf_user && buffer < 256) buffer = 256; /* (AUTO on two streams starts where it always did) */
     int ch = native_channels(name, 0, rates, sizeof rates);
+    if (ch > SDLCH) ch = SDLCH;
     SDL_AudioSpec want = {0}, have;
-    want.freq = RATE, want.format = AUDIO_F32SYS, want.channels = (Uint8)ch, want.samples = (Uint16)buffer, want.callback = out_cb;
+    want.freq = RATE, want.format = AUDIO_F32SYS, want.channels = (Uint8)ch, want.samples = (Uint16)(buffer < 64 ? 64 : buffer), want.callback = out_cb; /* 32: DUPLEX only */
     out_dev = open_direct(name, 0, &want, &have);
     direct_out = out_dev != 0;
     if (!out_dev) out_dev = SDL_OpenAudioDevice(name, 0, &want, &have, 0);
@@ -485,6 +559,7 @@ static void open_out(const char *name)
        g ? " | no USB output: the speaker stays silent" : "");
     hw_at = SDL_GetTicks() + 1200;
     if (cfg.opened) cfg.opened(have.samples, name ? name : "default");
+    if (direct_out) tune_card(name);
     SDL_PauseAudioDevice(out_dev, 0);
 }
 
@@ -499,8 +574,9 @@ static void open_in(const char *name)
     ar_restart(&ring);
     char rates[96];
     int ch = native_channels(name, 1, rates, sizeof rates);
+    if (ch > SDLCH) ch = SDLCH;
     SDL_AudioSpec want = {0}, have;
-    want.freq = RATE, want.format = AUDIO_F32SYS, want.channels = (Uint8)ch, want.samples = (Uint16)buffer, want.callback = in_cb;
+    want.freq = RATE, want.format = AUDIO_F32SYS, want.channels = (Uint8)ch, want.samples = (Uint16)(buffer < 64 ? 64 : buffer), want.callback = in_cb;
     in_dev = open_direct(name, 1, &want, &have);
     direct_in = in_dev != 0;
     if (!in_dev) in_dev = SDL_OpenAudioDevice(name, 1, &want, &have, 0);
@@ -535,6 +611,14 @@ static void buffer_for(const char *dev)
     buffer = buf_user ? buf_user : 256;
 }
 
+static int auto_slot(const char *id, int make)
+{
+    for (int i = 0; i < NDEVBUF; i++) if (*id && !strcmp(autobuf[i].id, id)) return i;
+    if (!make || !*id) return -1;
+    for (int i = 0; i < NDEVBUF; i++) if (!autobuf[i].id[0]) return i;
+    return 0;
+}
+
 /* DUPLEX: input and output both on one USB card, on ALSA, not turned off or failed there */
 static int duplex_wanted(const char *o, const char *i)
 {
@@ -552,6 +636,25 @@ static int duplex_wanted(const char *o, const char *i)
     return *ido && !strcmp(ido, idi) && strcmp(ido, duplex_failed);
 }
 
+/* a USB card opened: kept awake, and its controller's interrupt on the audio's spare core (the input
+ * thread's: idle under DUPLEX, and the one the interrupt wakes with two streams), off the screen's */
+static void tune_card(const char *dev)
+{
+    int usb, card = card_of(dev, &usb);
+    if (card < 0 || !usb || card == tuned_card) return;
+    tuned_card = card;
+    if (usbpm_on) {
+        int a = rts_usb_awake(card);
+        if (a > 0) lg("AUDIO", "card %d: USB autosuspend off", card);
+    }
+    if (irq_on && in_core >= 0) {
+        char note[120];
+        rts_irq_restore(&irq_saved); /* (the last card's, as it was) */
+        rts_irq_steer(card, in_core, &irq_saved, note, sizeof note);
+        lg("AUDIO", "%s", note);
+    }
+}
+
 static int start_duplex(const char *o, const char *i)
 {
     char keep_o[128], keep_i[128], id[48], rates[96], err[200];
@@ -562,6 +665,10 @@ static int start_duplex(const char *o, const char *i)
     dx_stop();
     duplex_on = 0;
     card_id(keep_o, id, sizeof id);
+    if (!buf_user) { /* AUTO: the lowest, or where this card settled */
+        int k = auto_slot(id, 0);
+        buffer = k >= 0 && valid_buffer(autobuf[k].frames) ? autobuf[k].frames : DX_AUTO;
+    }
     int cho = native_channels(keep_o, 0, rates, sizeof rates), chi = cfg.no_input ? 0 : native_channels(keep_i, 1, NULL, 0);
     atomic_store(&out_ch, cho), atomic_store(&in_ch, chi);
     atomic_store(&out_pair, out_pair_want * 2 + 1 < cho ? out_pair_want : 0);
@@ -572,13 +679,14 @@ static int start_duplex(const char *o, const char *i)
     atomic_store(&guard, 0);
     int per = !periods_env && *dx_more && !strcmp(dx_more, id) && buffer <= dx_more_frames ? 3 : duplex_periods;
     DxConfig c = {.card = id, .ch_in = chi, .ch_out = cho, .frames = buffer, .periods = per, .rate = rate_hz,
-                  .on_thread = dx_thread, .period = dx_period, .ud = NULL, .log = lg};
+                  .on_thread = dx_thread, .period = dx_period, .ud = NULL, .log = lg, .resample = resample_on, .native = native_want};
     if (dx_start(&c, err, sizeof err) < 0) {
         lg("AUDIO", "DUPLEX not possible on %s (%s): two streams instead", id, err);
         snprintf(duplex_failed, sizeof duplex_failed, "%s", id);
         return 0;
     }
     duplex_on = 1, direct_in = direct_out = 1;
+    tune_card(keep_o);
     snprintf(out_name, sizeof out_name, "%s", keep_o), snprintf(in_name, sizeof in_name, "%s", keep_i);
     int fr = dx_frames();
     atomic_store(&in_block, fr);
@@ -643,6 +751,8 @@ static void save(void)
     for (int i = 0; i < NDEVBUF; i++)
         if (devbuf[i].id[0]) fprintf(f, "buffer@%s=%d\n", devbuf[i].id, devbuf[i].frames);
     if (*dx_more && dx_more_frames > 0) fprintf(f, "periods3@%s=%d\n", dx_more, dx_more_frames);
+    for (int i = 0; i < NDEVBUF; i++)
+        if (autobuf[i].id[0] && autobuf[i].frames > 0) fprintf(f, "auto@%s=%d\n", autobuf[i].id, autobuf[i].frames);
     fclose(f);
     rename(tmp, cfg.settings);
 }
@@ -660,12 +770,15 @@ static void load(void)
         *v++ = 0;
         if (!strcmp(line, "in")) snprintf(in_want, sizeof in_want, "%s", v);
         else if (!strcmp(line, "out")) snprintf(out_want, sizeof out_want, "%s", v);
-        else if (!strcmp(line, "in_pair")) in_pair_want = atoi(v) & 3;
-        else if (!strcmp(line, "out_pair")) out_pair_want = atoi(v) & 3;
+        else if (!strcmp(line, "in_pair")) in_pair_want = atoi(v) & (MAXCH / 2 - 1);
+        else if (!strcmp(line, "out_pair")) out_pair_want = atoi(v) & (MAXCH / 2 - 1);
         else if (!strcmp(line, "buffer")) buf_user = atoi(v);
         else if (!strncmp(line, "periods3@", 9) && valid_buffer(atoi(v)))
             snprintf(dx_more, sizeof dx_more, "%s", line + 9), dx_more_frames = atoi(v);
-        else if (!strncmp(line, "buffer@", 7))
+        else if (!strncmp(line, "auto@", 5) && valid_buffer(atoi(v))) {
+            int k = auto_slot(line + 5, 1);
+            if (k >= 0) snprintf(autobuf[k].id, sizeof autobuf[k].id, "%s", line + 5), autobuf[k].frames = atoi(v);
+        } else if (!strncmp(line, "buffer@", 7))
             for (int i = 0; i < NDEVBUF; i++)
                 if (!devbuf[i].id[0]) { snprintf(devbuf[i].id, sizeof devbuf[i].id, "%s", line + 7), devbuf[i].frames = atoi(v); break; }
     }
@@ -673,6 +786,84 @@ static void load(void)
 }
 
 /* ---------------------------------------------------------------- the app's side */
+/* ---------------------------------------------------------------- the log: issues and latency
+ * For every app the same, through cfg.log, whatever its own log does:
+ *   LATENCY  what the audio path holds, each time it changes (opening, a reopen, a new buffer, the
+ *            direct thread's measurement), and a cable loop's measured round trip (ua_latency_test)
+ *   ISSUE    a 10 s window with anything wrong in it (dropouts, the input's underruns and skips, clips,
+ *            reopens, slips): what, how many, at what buffer; nothing when all is well
+ *   SUMMARY  at ua_stop: the whole run in one line */
+static struct {
+    Uint32 next;                   /* the next 10 s window's end (0: not started) */
+    unsigned u, s, d, ic, oc, r, sl; /* the counters at the window's start */
+    unsigned tu, ts, td, tic, toc, tr, tsl, windows; /* the run's totals, and its windows with issues */
+    float lat;                     /* the latency last logged (ms; 0: none yet) */
+    int lt_seen;                   /* the cable loop's last result logged (microseconds) */
+    uint64_t t0;
+    char path[96];
+} wl;
+
+/* a counter's growth since the last look (a reopen can start one again from 0) */
+static unsigned grew(unsigned now, unsigned *was)
+{
+    unsigned d = now >= *was ? now - *was : now;
+    *was = now;
+    return d;
+}
+
+static void path_text(const UaStatus *s, char *b, size_t n)
+{
+    if (s->duplex)
+        snprintf(b, n, "%s, %d frames x %d periods%s%s", s->have_input ? "DUPLEX" : "PLAYBACK", s->buffer, dx_periods_now,
+                 kdrv_on ? ", driver " NEW_DRIVER : "", s->resampling ? ", ALSA converting the rate" : "");
+    else
+        snprintf(b, n, "%s, %d frames%s", s->direct_out ? "DIRECT" : "shared (dmix)", s->buffer, kdrv_on ? ", driver " NEW_DRIVER : "");
+}
+
+static void watch(Uint32 now)
+{
+    if (hw_at || (!out_dev && !duplex_on)) return; /* not open, or not settled */
+    UaStatus s;
+    ua_status(&s);
+    char path[96];
+    path_text(&s, path, sizeof path);
+    int ho, hi;
+    if (s.latency_ms > 0.f && (fabsf(s.latency_ms - wl.lat) >= 0.5f || strcmp(path, wl.path))) {
+        wl.lat = s.latency_ms;
+        snprintf(wl.path, sizeof wl.path, "%s", path);
+        lg("LATENCY", "%s ~%.1f ms %s (%s)", s.have_input ? "round trip" : "out", s.latency_ms,
+           duplex_on && dx_held(&ho, &hi) ? "measured, the interface's converters not included" : "estimated", path);
+    }
+    int us = atomic_load(&lt_result_us);
+    if (atomic_load(&lt_state) == LT_IDLE && !atomic_load(&lt_req) && us != wl.lt_seen) {
+        wl.lt_seen = us;
+        if (us > 0) lg("LATENCY", "round trip through a cable, measured: %.2f ms (%d frames), the interface included", us / 1000.0, us * rate_hz / 1000000);
+        else if (us < 0) lg("ISSUE", "latency test: nothing came back in 0.5 s (no cable from the output to the input?)");
+    }
+    if (!wl.next) { /* the first look: the counters as they are */
+        wl.next = now + 10000;
+        grew(s.underruns, &wl.u), grew(s.skips, &wl.s), grew(s.dropouts, &wl.d), grew(s.in_clips, &wl.ic);
+        grew(s.out_clips, &wl.oc), grew(s.reopens, &wl.r), grew(s.slips, &wl.sl);
+        return;
+    }
+    if ((Sint32)(now - wl.next) < 0) return;
+    wl.next = now + 10000;
+    unsigned d = grew(s.dropouts, &wl.d), u = grew(s.underruns, &wl.u), k = grew(s.skips, &wl.s), ic = grew(s.in_clips, &wl.ic);
+    unsigned oc = grew(s.out_clips, &wl.oc), r = grew(s.reopens, &wl.r), sl = grew(s.slips, &wl.sl);
+    wl.td += d, wl.tu += u, wl.ts += k, wl.tic += ic, wl.toc += oc, wl.tr += r, wl.tsl += sl;
+    if (!(d | u | k | ic | oc | r | sl)) return;
+    wl.windows++;
+    char b[300];
+    size_t n = 0;
+    struct { unsigned v; const char *what; } it[] = {{d, "output dropouts"}, {u, "input underruns"}, {k, "input skips"},
+        {ic, "input clips"}, {oc, "output clips"}, {r, "reopens"}, {sl, "clock slips"}};
+    b[0] = 0;
+    for (unsigned i = 0; i < sizeof it / sizeof it[0]; i++)
+        if (it[i].v && n < sizeof b) n += (size_t)snprintf(b + n, sizeof b - n, "%s%u %s", n ? ", " : "", it[i].v, it[i].what);
+    lg("ISSUE", "last 10 s: %s (%s, ~%.1f ms%s)", b, path, s.latency_ms,
+       d && !s.buffer_auto ? "; a bigger buffer rides it out" : d ? "; AUTO grows the buffer after 3 in 20 s" : "");
+}
+
 void ua_start(const UaConfig *c)
 {
     cfg = *c;
@@ -680,7 +871,10 @@ void ua_start(const UaConfig *c)
     ar_init(&ring);
     ring.rate = rate_hz;
     ua_pin(cfg.app); /* (if the app didn't before SDL_Init) */
+    memset(&wl, 0, sizeof wl), wl.t0 = now_ns();
     if (*pin_note) lg("AUDIO", "%s", pin_note);
+    if (*tune_note()) lg("AUDIO", "audio mode: %s", tune_note());
+    if (*kd_note()) lg("AUDIO", "driver: %s", kd_note());
     load();
     char envn[64];
     snprintf(envn, sizeof envn, "%s_BUFFER", cfg.app);
@@ -698,14 +892,35 @@ void ua_start(const UaConfig *c)
     e = getenv(envn);
     duplex_periods = e && atoi(e) >= 3 ? 3 : 2;
     periods_env = e && *e;
-    buffer_for(pick(0)); /* AUTO starts low (256): it matches the interface's period, and grows if it must */
+    struct { const char *name; int *flag; } onoff[] = {
+        {"NOIDLE", &noidle_on}, {"USBPM", &usbpm_on}, {"IRQ", &irq_on}, {"RESAMPLE", &resample_on}};
+    for (unsigned k = 0; k < sizeof onoff / sizeof onoff[0]; k++) {
+        snprintf(envn, sizeof envn, "%s_%s", cfg.app, onoff[k].name);
+        e = getenv(envn);
+        *onoff[k].flag = !(e && *e == '0');
+    }
+    snprintf(envn, sizeof envn, "%s_NATIVE", cfg.app);
+    e = getenv(envn);
+    native_want = !(e && *e == '0'); /* on: no plug layer; plughw whenever the interface won't */
+    if (*mem_note) lg("AUDIO", "%s (%s_MLOCK=0 turns this off)", mem_note, cfg.app);
+    if (noidle_on && noidle_fd < 0) {
+        char note[96];
+        noidle_fd = rts_noidle_open(note, sizeof note);
+        lg("AUDIO", "%s (%s_NOIDLE=0 turns this off)", note, cfg.app);
+    }
+    buffer_for(pick(0)); /* AUTO: 64 on the direct path, 256 on two streams (matched to the interface's period); grows if it must */
     started = 1;
     follow(1);
+    /* again, now that the audio's libraries are loaded and its threads started: their pages locked as touched */
+    if (mlock_mode) rts_lock_memory(mlock_mode >= 2, mem_note, sizeof mem_note);
 }
 
 void ua_event(const SDL_Event *e)
 {
     if (!started) return;
+    /* a device plugged in goes to the built-in driver first: over to the newer one (its card goes and
+     * comes back, which is two more events, with nothing then left to move) */
+    if (e->type == SDL_AUDIODEVICEADDED && kdrv_on && kd_take() > 0) lg("AUDIO", "driver: %s", kd_note());
     if (e->type == SDL_AUDIODEVICEADDED || e->type == SDL_AUDIODEVICEREMOVED) follow(0);
 }
 
@@ -720,6 +935,7 @@ int ua_tick(void)
 {
     if (!started) return 0;
     Uint32 now = SDL_GetTicks();
+    watch(now);
     /* what the hardware runs, a moment after opening; the buffer matched to the period */
     if (hw_at && (Sint32)(now - hw_at) >= 0) {
         hw_at = 0;
@@ -813,6 +1029,12 @@ int ua_tick(void)
         unsigned d = atomic_load(&dropouts);
         if (!buf_user && d - drop_mark >= 3 && buffer < 2048) {
             buffer *= 2;
+            if (duplex_on) { /* kept for this card: the next start begins here */
+                char id[48];
+                card_id(out_name, id, sizeof id);
+                int k = auto_slot(id, 1);
+                if (k >= 0) snprintf(autobuf[k].id, sizeof autobuf[k].id, "%s", id), autobuf[k].frames = buffer, save();
+            }
             notes |= UA_NOTE_BUFFER;
             char why[64];
             snprintf(why, sizeof why, "%u output dropouts in 20 s", d - drop_mark);
@@ -839,10 +1061,20 @@ const char *ua_note_text(int note, char *b, int n)
 
 void ua_stop(void)
 {
+    if (started) {
+        double min = (double)(now_ns() - wl.t0) / 60e9;
+        lg("SUMMARY", "%.1f min: %u output dropouts, %u input underruns, %u skips, %u clips in / %u out, %u reopens, %u slips; "
+           "%u of the 10 s windows had an issue; latency ~%.1f ms (%s)", min, wl.td, wl.tu, wl.ts, wl.tic, wl.toc, wl.tr, wl.tsl,
+           wl.windows, wl.lat, *wl.path ? wl.path : "never opened");
+    }
+    if (kdrv_on) kd_guard_clear(); /* a clean end: the newer driver stays on for the next start */
     dx_stop(), duplex_on = 0;
     if (out_dev) SDL_CloseAudioDevice(out_dev), out_dev = 0;
     if (in_dev) SDL_CloseAudioDevice(in_dev), in_dev = 0;
+    rts_irq_restore(&irq_saved), tuned_card = -1;
+    rts_noidle_close(&noidle_fd);
     started = 0;
+    tune_stop(); /* (and if the app never gets here, the keeper puts it back as it ends) */
 }
 
 void ua_cycle_device(int capture, int dir)
@@ -872,17 +1104,21 @@ void ua_cycle_pair(int capture, int dir)
 
 void ua_cycle_buffer(int dir)
 {
-    static const int B[7] = {0, 64, 128, 256, 512, 1024, 2048};
+    static const int B[8] = {0, 32, 64, 128, 256, 512, 1024, 2048};
     int k = 0;
-    for (int i = 0; i < 7; i++) if (B[i] == buf_user) k = i;
+    for (int i = 0; i < 8; i++) if (B[i] == buf_user) k = i;
     k += dir;
-    if (k < 0 || k > 6) return; /* the ends: AUTO and 2048 (no wrapping round from AUTO to 2048) */
+    if (k < 0 || k > 7) return; /* the ends: AUTO and 2048 (no wrapping round from AUTO to 2048) */
     buf_user = B[k];
     buffer = buf_user ? buf_user : 256;
     matched_period = 0;
     /* kept for this interface (by its card id), so each interface comes back with its own */
     char id[48];
     card_id(out_name, id, sizeof id);
+    if (!buf_user) { /* AUTO chosen again: from the lowest once more */
+        int a = auto_slot(id, 0);
+        if (a >= 0) autobuf[a].id[0] = 0, autobuf[a].frames = 0;
+    }
     if (*id) {
         int slot = -1;
         for (int i = 0; i < NDEVBUF; i++) if (!strcmp(devbuf[i].id, id)) slot = i;
@@ -929,5 +1165,6 @@ void ua_status(UaStatus *s)
         int ho, hi; /* measured, once known: what each direction holds, the driver's queue included */
         if (dx_held(&ho, &hi)) s->latency_ms = (float)(cfg.no_input ? ho : ho + (hi > 0 ? hi : 0) + fr) * 1000.f / RATE;
         s->have_input = !cfg.no_input;
+        s->native = dx_native(), s->resampling = dx_resampling();
     }
 }

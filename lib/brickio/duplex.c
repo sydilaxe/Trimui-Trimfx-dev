@@ -5,6 +5,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,7 +20,8 @@ typedef struct snd_hw snd_pcm_hw_params_t;
 typedef struct snd_sw snd_pcm_sw_params_t;
 typedef unsigned long uframes;
 typedef long sframes;
-enum { ST_PLAYBACK = 0, ST_CAPTURE = 1, ACCESS_RW_INTERLEAVED = 3, FORMAT_FLOAT_LE = 14 };
+enum { ST_PLAYBACK = 0, ST_CAPTURE = 1, ACCESS_RW_INTERLEAVED = 3 };
+enum { FORMAT_S16_LE = 2, FORMAT_S24_LE = 6, FORMAT_S32_LE = 10, FORMAT_FLOAT_LE = 14, FORMAT_S24_3LE = 32 };
 
 static struct {
     void *lib;
@@ -94,22 +96,41 @@ static atomic_uint xruns, done;
 static atomic_int out_held = -1, in_held = -1; /* frames waiting in each direction, the driver's included */
 static uframes out_size;                     /* the output's buffer as the interface gave it */
 static int prime_on;                         /* after a start: the output kept fed until the input comes */
+static int native_on, resampling;            /* hw: in the interface's format; ALSA converting the rate */
+static char devname[96];
 
-/* one direction: float, the interface's channels, 48 kHz exactly (no resampling here: an
- * interface that can't do 48 kHz stays on the SDL path, whose conversion is better), period;
- * the buffer: the output's kept to what it queues, the input's roomier (it costs no latency:
- * each period is read the moment it is in) */
-static int setup(snd_pcm_t *p, int ch, unsigned want_rate, uframes *period, uframes buffer, uframes *got_buffer, char *err, int n, const char *what)
+/* one direction: the format (float through plughw; native: the interface's own integer format on hw:),
+ * the interface's channels, the rate, the period. The rate exactly if the interface runs it; if not, and
+ * resampling is allowed (plughw only), ALSA's rate plugin converts it here, on the direct path, rather
+ * than the app falling back to two streams (which convert it with the same plugin, and add a cushion).
+ * The buffer: the output's kept to what it queues, the input's roomier (it costs no latency: each period
+ * is read the moment it is in). *fmt: what was set; *resampled: 1 if converting */
+static int setup(snd_pcm_t *p, int ch, unsigned want_rate, int native, int allow_resample, int *fmt, int *resampled, uframes *period,
+                 uframes buffer, uframes *got_buffer, char *err, int n, const char *what)
 {
+    static const int NATIVE[] = {FORMAT_S32_LE, FORMAT_S24_3LE, FORMAT_S24_LE, FORMAT_S16_LE};
     snd_pcm_hw_params_t *hw = NULL;
     snd_pcm_sw_params_t *sw = NULL;
     unsigned rate = want_rate;
-    int dir = 0, e;
+    int dir = 0, e = 0;
     uframes buf = buffer;
-    if ((e = A.hw_malloc(&hw)) < 0) goto fail;
-    if ((e = A.hw_any(p, hw)) < 0 || (e = A.hw_access(p, hw, ACCESS_RW_INTERLEAVED)) < 0 || (e = A.hw_format(p, hw, FORMAT_FLOAT_LE)) < 0 ||
-        (e = A.hw_channels(p, hw, (unsigned)ch)) < 0 || (e = A.hw_resample(p, hw, 0)) < 0 || (e = A.hw_rate(p, hw, &rate, &dir)) < 0)
-        goto fail;
+    *resampled = 0;
+    for (int rs = 0; rs <= (allow_resample && !native); rs++) {
+        if (hw) A.hw_free(hw), hw = NULL;
+        rate = want_rate;
+        if ((e = A.hw_malloc(&hw)) < 0) goto fail;
+        if ((e = A.hw_any(p, hw)) < 0 || (e = A.hw_access(p, hw, ACCESS_RW_INTERLEAVED)) < 0) goto fail;
+        if (native) {
+            e = -22;
+            for (unsigned i = 0; i < sizeof NATIVE / sizeof NATIVE[0] && e < 0; i++)
+                if ((e = A.hw_format(p, hw, NATIVE[i])) == 0) *fmt = NATIVE[i];
+            if (e < 0) goto fail;
+        } else if ((e = A.hw_format(p, hw, FORMAT_FLOAT_LE)) < 0) goto fail;
+        else *fmt = FORMAT_FLOAT_LE;
+        if ((e = A.hw_channels(p, hw, (unsigned)ch)) < 0 || (e = A.hw_resample(p, hw, (unsigned)rs)) < 0 || (e = A.hw_rate(p, hw, &rate, &dir)) < 0)
+            goto fail;
+        if (rate == want_rate) { *resampled = rs; break; }
+    }
     if (rate != want_rate) { snprintf(err, (size_t)n, "%s: the interface runs %u Hz, not %u", what, rate, want_rate); A.hw_free(hw); return -1; }
     if ((e = A.hw_period(p, hw, period, &dir)) < 0 || (e = A.hw_buffer(p, hw, &buf)) < 0 || (e = A.hw_apply(p, hw)) < 0) goto fail;
     A.hw_get_period(hw, period, &dir);
@@ -126,6 +147,62 @@ fail:
     if (hw) A.hw_free(hw);
     if (sw) A.sw_free(sw);
     return -1;
+}
+
+/* ---------------------------------------------------------------- native: the interface's own format
+ * On hw: (no plug layer) the samples are converted here, float to and from the interface's integers */
+static int fmt_in, fmt_out;         /* FORMAT_* each way */
+static void *craw, *praw;           /* native: the samples as the interface has them */
+
+static int bytes_of(int fmt) { return fmt == FORMAT_S16_LE ? 2 : fmt == FORMAT_S24_3LE ? 3 : 4; }
+
+static void to_float(const void *src, int fmt, float *dst, size_t n)
+{
+    const uint8_t *b = src;
+    for (size_t i = 0; i < n; i++) {
+        int32_t v;
+        switch (fmt) {
+        case FORMAT_S16_LE: v = (int16_t)(b[2 * i] | b[2 * i + 1] << 8); dst[i] = (float)v * (1.f / 32768.f); break;
+        case FORMAT_S24_3LE: v = (int32_t)((uint32_t)b[3 * i] << 8 | (uint32_t)b[3 * i + 1] << 16 | (uint32_t)b[3 * i + 2] << 24) >> 8;
+            dst[i] = (float)v * (1.f / 8388608.f); break;
+        case FORMAT_S24_LE: v = (int32_t)((uint32_t)b[4 * i] << 8 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 24) >> 8;
+            dst[i] = (float)v * (1.f / 8388608.f); break;
+        default: v = (int32_t)((uint32_t)b[4 * i] | (uint32_t)b[4 * i + 1] << 8 | (uint32_t)b[4 * i + 2] << 16 | (uint32_t)b[4 * i + 3] << 24);
+            dst[i] = (float)((double)v * (1.0 / 2147483648.0)); break;
+        }
+    }
+}
+
+static void from_float(const float *src, int fmt, void *dst, size_t n)
+{
+    uint8_t *b = dst;
+    for (size_t i = 0; i < n; i++) {
+        float x = src[i]; /* the same full scale both ways (2^15, 2^23, 2^31), +1 clipped a step short */
+        if (!(x > -1.f)) x = -1.f; /* (a NaN too) */
+        if (x > 1.f) x = 1.f;
+        switch (fmt) {
+        case FORMAT_S16_LE: {
+            int32_t v = (int32_t)lrintf(x * 32768.f);
+            if (v > 32767) v = 32767;
+            b[2 * i] = (uint8_t)v, b[2 * i + 1] = (uint8_t)(v >> 8);
+        } break;
+        case FORMAT_S24_3LE: {
+            int32_t v = (int32_t)lrintf(x * 8388608.f);
+            if (v > 8388607) v = 8388607;
+            b[3 * i] = (uint8_t)v, b[3 * i + 1] = (uint8_t)(v >> 8), b[3 * i + 2] = (uint8_t)(v >> 16);
+        } break;
+        case FORMAT_S24_LE: {
+            int32_t v = (int32_t)lrintf(x * 8388608.f);
+            if (v > 8388607) v = 8388607;
+            b[4 * i] = (uint8_t)v, b[4 * i + 1] = (uint8_t)(v >> 8), b[4 * i + 2] = (uint8_t)(v >> 16), b[4 * i + 3] = (uint8_t)(v < 0 ? 0xff : 0);
+        } break;
+        default: {
+            double d = (double)x * 2147483648.0;
+            int32_t v = d >= 2147483647.0 ? INT32_MAX : (int32_t)lrint(d);
+            b[4 * i] = (uint8_t)v, b[4 * i + 1] = (uint8_t)(v >> 8), b[4 * i + 2] = (uint8_t)(v >> 16), b[4 * i + 3] = (uint8_t)(v >> 24);
+        } break;
+        }
+    }
 }
 
 /* both from the top: the output's buffer filled with silence, then both started together.
@@ -199,16 +276,21 @@ static void *loop(void *arg)
             if (e == -EINTR || e == -EAGAIN) prime_on = 1; /* again, unless stopping */
         }
         /* a whole period in (playback only: none; the output's own pace times the loop) */
+        const size_t in_fb = (size_t)cfg.ch_in * (size_t)bytes_of(fmt_in), out_fb = (size_t)cfg.ch_out * (size_t)bytes_of(fmt_out);
         while (!e && cap && got < frames) {
-            sframes r = A.readi(cap, cbuf + (size_t)got * (size_t)cfg.ch_in, (uframes)(frames - got));
+            void *at = native_on ? (void *)((uint8_t *)craw + (size_t)got * in_fb) : (void *)(cbuf + (size_t)got * (size_t)cfg.ch_in);
+            sframes r = A.readi(cap, at, (uframes)(frames - got));
             if (r < 0) { e = (int)r; break; }
             got += (int)r;
         }
         if (!e) {
+            if (native_on && cap) to_float(craw, fmt_in, cbuf, (size_t)frames * (size_t)cfg.ch_in);
             cfg.period(cbuf, pbuf, frames, cfg.ud);
+            if (native_on) from_float(pbuf, fmt_out, praw, (size_t)frames * (size_t)cfg.ch_out);
             int put = 0;
             while (put < frames) {
-                sframes w = A.writei(play, pbuf + (size_t)put * (size_t)cfg.ch_out, (uframes)(frames - put));
+                const void *at = native_on ? (const void *)((const uint8_t *)praw + (size_t)put * out_fb) : (const void *)(pbuf + (size_t)put * (size_t)cfg.ch_out);
+                sframes w = A.writei(play, at, (uframes)(frames - put));
                 if (w < 0) { e = (int)w; break; }
                 put += (int)w;
             }
@@ -231,14 +313,40 @@ static void *loop(void *arg)
     return NULL;
 }
 
-static void close_all(void)
+static void close_streams(void)
 {
     if (cap && linked) A.unlink(cap);
     if (cap) A.close(cap), cap = NULL;
     if (play) A.close(play), play = NULL;
-    free(cbuf), free(pbuf), free(silence);
-    cbuf = pbuf = silence = NULL;
     linked = 0;
+}
+
+static void close_all(void)
+{
+    close_streams();
+    free(cbuf), free(pbuf), free(silence), free(craw), free(praw);
+    cbuf = pbuf = silence = NULL, craw = praw = NULL;
+}
+
+/* both streams opened and set up on dev; 0, or -1 with the streams closed and err set */
+static int open_streams(const char *dev, int native, unsigned rate, uframes *pp, uframes *cp, char *err, int n)
+{
+    int e;
+    if ((e = A.open(&play, dev, ST_PLAYBACK, 0)) < 0) { snprintf(err, (size_t)n, "output %s: %s", dev, A.strerror(e)); play = NULL; return -1; }
+    if (cfg.ch_in > 0 && (e = A.open(&cap, dev, ST_CAPTURE, 0)) < 0) {
+        snprintf(err, (size_t)n, "input %s: %s", dev, A.strerror(e));
+        cap = NULL, close_streams();
+        return -1;
+    }
+    int rs_out = 0, rs_in = 0;
+    out_size = 0, fmt_in = fmt_out = FORMAT_FLOAT_LE;
+    if (setup(play, cfg.ch_out, rate, native, cfg.resample, &fmt_out, &rs_out, pp, *pp * (uframes)periods, &out_size, err, n, "output") < 0 ||
+        (cap && setup(cap, cfg.ch_in, rate, native, cfg.resample, &fmt_in, &rs_in, cp, *cp * 8, NULL, err, n, "input") < 0)) {
+        close_streams();
+        return -1;
+    }
+    resampling = rs_out || rs_in;
+    return 0;
 }
 
 int dx_start(const DxConfig *c, char *err, int n)
@@ -247,19 +355,35 @@ int dx_start(const DxConfig *c, char *err, int n)
     if (load(err, n) < 0) return -1;
     cfg = *c;
     periods = c->periods >= 3 ? 3 : 2;
-    char dev[96];
-    if (!strncmp(c->card, "pcm:", 4)) snprintf(dev, sizeof dev, "%s", c->card + 4); /* (tests: any PCM, e.g. "pcm:null") */
-    else snprintf(dev, sizeof dev, "plughw:CARD=%s,DEV=0", c->card);
-    int e;
-    if ((e = A.open(&play, dev, ST_PLAYBACK, 0)) < 0) { snprintf(err, (size_t)n, "output %s: %s", dev, A.strerror(e)); play = NULL; close_all(); return -1; }
-    if (c->ch_in > 0 && (e = A.open(&cap, dev, ST_CAPTURE, 0)) < 0) { snprintf(err, (size_t)n, "input %s: %s", dev, A.strerror(e)); cap = NULL; close_all(); return -1; }
+    char *dev = devname;
+    const size_t dn = sizeof devname;
+    int test_pcm = !strncmp(c->card, "pcm:", 4); /* (tests: any PCM, e.g. "pcm:null") */
     unsigned rate = c->rate > 0 ? (unsigned)c->rate : 48000u;
     uframes pp = (uframes)c->frames, cp = (uframes)c->frames;
-    out_size = 0;
-    if (setup(play, c->ch_out, rate, &pp, pp * (uframes)periods, &out_size, err, n, "output") < 0 ||
-        (cap && setup(cap, c->ch_in, rate, &cp, cp * 8, NULL, err, n, "input") < 0)) {
-        close_all();
-        return -1;
+    native_on = 0;
+    /* native: hw: in the interface's own format, no plug layer; anything it can't do (the rate, the
+     * format) and it is plughw as always */
+    if (c->native) {
+        char nerr[160] = "";
+        if (test_pcm) snprintf(dev, dn, "%s", c->card + 4);
+        else snprintf(dev, dn, "hw:CARD=%s,DEV=0", c->card);
+        if (open_streams(dev, 1, rate, &pp, &cp, nerr, sizeof nerr) == 0) {
+            native_on = 1;
+            if (cap && pp != cp) { /* hw: gave each way another period: plughw may match them */
+                snprintf(nerr, sizeof nerr, "the periods differ (output %lu, input %lu)", pp, cp);
+                close_streams(), native_on = 0;
+            }
+        }
+        if (!native_on && c->log) c->log("AUDIO", "NATIVE not possible on %s (%s): plughw", dev, nerr);
+        if (!native_on) pp = cp = (uframes)c->frames;
+    }
+    if (!native_on) {
+        if (test_pcm) snprintf(dev, dn, "%s", c->card + 4);
+        else snprintf(dev, dn, "plughw:CARD=%s,DEV=0", c->card);
+        if (open_streams(dev, 0, rate, &pp, &cp, err, n) < 0) {
+            close_all();
+            return -1;
+        }
     }
     if (!cap) cp = pp;
     if (pp != cp) { snprintf(err, (size_t)n, "the periods differ (output %lu, input %lu)", pp, cp); close_all(); return -1; }
@@ -267,8 +391,12 @@ int dx_start(const DxConfig *c, char *err, int n)
     if (!out_size) out_size = pp * (uframes)periods;
     cbuf = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), sizeof(float));
     pbuf = calloc((size_t)frames * (size_t)c->ch_out, sizeof(float));
-    silence = calloc((size_t)frames * (size_t)c->ch_out, sizeof(float));
-    if (!cbuf || !pbuf || !silence) { snprintf(err, (size_t)n, "out of memory"); close_all(); return -1; }
+    silence = calloc((size_t)frames * (size_t)c->ch_out, 4); /* (zero in every format; 4 bytes a sample at most) */
+    if (native_on) {
+        craw = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), 4);
+        praw = calloc((size_t)frames * (size_t)c->ch_out, 4);
+    }
+    if (!cbuf || !pbuf || !silence || (native_on && (!craw || !praw))) { snprintf(err, (size_t)n, "out of memory"); close_all(); return -1; }
     linked = cap && A.link(cap, play) == 0;
     atomic_store(&xruns, 0), atomic_store(&done, 0), atomic_store(&out_held, -1), atomic_store(&in_held, -1);
     if (restart() < 0) { snprintf(err, (size_t)n, "could not start the streams"); close_all(); return -1; }
@@ -283,10 +411,12 @@ int dx_start(const DxConfig *c, char *err, int n)
     if (cfg.log)
     {
         if (cap)
-            cfg.log("AUDIO", "DUPLEX on %s: %u Hz, %d frames a period, %d queued out, %s; round trip ~%.1f ms + the interface", dev, rate, frames,
-                    periods, linked ? "linked (one start)" : "not linked", (double)frames * (1 + periods) * 1000.0 / rate);
+            cfg.log("AUDIO", "DUPLEX on %s: %u Hz%s, %d frames a period, %d queued out, %s%s; round trip ~%.1f ms + the interface", dev, rate,
+                    resampling ? " (converted by ALSA: the interface can't run it)" : "", frames, periods, linked ? "linked (one start)" : "not linked",
+                    native_on ? ", the interface's own format" : "", (double)frames * (1 + periods) * 1000.0 / rate);
         else
-            cfg.log("AUDIO", "PLAYBACK on %s: %u Hz, %d frames a period, %d queued; out in ~%.1f ms + the interface", dev, rate, frames, periods,
+            cfg.log("AUDIO", "PLAYBACK on %s: %u Hz%s, %d frames a period, %d queued%s; out in ~%.1f ms + the interface", dev, rate,
+                    resampling ? " (converted by ALSA: the interface can't run it)" : "", frames, periods, native_on ? ", the interface's own format" : "",
                     (double)frames * periods * 1000.0 / rate);
     }
     return 0;
@@ -303,6 +433,8 @@ void dx_stop(void)
 }
 
 int dx_alive(void) { return atomic_load(&alive); }
+int dx_native(void) { return native_on; }
+int dx_resampling(void) { return resampling; }
 int dx_frames(void) { return frames; }
 unsigned dx_xruns(void) { return atomic_load(&xruns); }
 unsigned dx_periods_done(void) { return atomic_load_explicit(&done, memory_order_relaxed); }

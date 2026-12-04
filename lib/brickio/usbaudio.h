@@ -13,7 +13,8 @@
  *     about 90 ms; the period then follows the buffer. Checked against the kernel after opening,
  *     with the shared path as the fallback. <app>_DIRECT=0 turns it off
  *   - opens it in 32-bit float with its native channels (from the kernel's stream0), so a 24- or
- *     32-bit interface keeps its bits and a multichannel one (a MixPre) offers its channel pairs
+ *     32-bit interface keeps its bits and a multichannel one (a MixPre) offers its channel pairs:
+ *     up to 32 channels on the direct path (16 pairs), 8 through SDL
  *   - the input through aring: a small cushion, clock drift followed by resampling (no skips), mono
  *     to both sides
  *   - the audio threads at real-time priority (SCHED_FIFO)
@@ -23,6 +24,15 @@
  *   - a watchdog: a device that stops calling back is opened again
  *   - optionally keeps the sound out of the internal speaker unless it is chosen (an FX send)
  *   - logs what the hardware really runs (format, rate, channels, period) and every decision
+ *   - the system around it (rtsys.h), each step best effort and logged: the process's memory locked as
+ *     touched (<app>_MLOCK=0 off, 2 new mappings too), the cores out of deep idle while audio runs
+ *     (<app>_NOIDLE=0 off), the USB interface's autosuspend off (<app>_USBPM=0 off), its controller's
+ *     interrupt on the input thread's core, put back by ua_stop (<app>_IRQ=0 off)
+ *   - the direct path: an interface that can't run the rate converted by ALSA there, not two streams
+ *     (<app>_RESAMPLE=0 off); hw: in the interface's own format, no plug layer, plughw when the
+ *     interface won't (<app>_NATIVE=0 off)
+ *   - AUTO on the direct path starts at 64 frames (the least latency), grows if the interface can't
+ *     keep up, and remembers where it settled for that interface (audio.txt auto@<card>=)
  * Costs: the ring's cubic interpolation, a few dozen operations a frame; nothing on the main thread
  * but a status check each frame. */
 #pragma once
@@ -47,8 +57,15 @@ typedef struct {
 } UaConfig;
 
 /* first thing, before SDL_Init: the audio threads get cores of their own, and every thread started
- * from here on (SDL's own: its device watch, its video) keeps to the others. app: the settings prefix */
+ * from here on (SDL's own: its device watch, its video) keeps to the others. The audio mode starts
+ * here too (tune.h; <app>_TUNE=0 not), and the newer USB audio driver is loaded and the interfaces
+ * moved to it (kdrv.h; <app>_DRIVER=builtin not, and its safety net: driver-off.txt). Both on by
+ * default from brickio 0.4. app: the settings prefix */
 void ua_pin(const char *app);
+/* the app is done with the network (0: its update check has answered, or it doesn't check): the audio
+ * mode turns Wi-Fi off now; 1: it needs it again (a check asked for in SETUP), on again. Until the first
+ * ua_wifi(0), Wi-Fi stays as it is (<app>_WIFI=0: off from the start; <app>_WIFI=1: never touched) */
+void ua_wifi(int on);
 /* the cores ua_pin gave the output and input threads (-1: none); 1 if pinned. An app with threads of
  * its own to place (a render-ahead thread, say) keeps them off these. <app>_CORES=out,in chooses them */
 int ua_cores(int *out, int *in);
@@ -56,17 +73,20 @@ int ua_cores(int *out, int *in);
 void ua_start(const UaConfig *c);
 /* each SDL event (hot-plug) */
 void ua_event(const SDL_Event *e);
-/* main thread, each frame: the watchdog, the buffer, the logs. Returns UA_NOTE_* bits for the app to
- * show (ua_note_text gives a line for each) */
+/* main thread, each frame: the watchdog, the buffer, the logs (through UaConfig.log: LATENCY each time
+ * it changes, ISSUE for each 10 s with dropouts, clips or reopens in it, SUMMARY at ua_stop). Returns
+ * UA_NOTE_* bits for the app to show (ua_note_text gives a line for each) */
 enum { UA_NOTE_GUARD = 1, UA_NOTE_UNGUARD = 2, UA_NOTE_BUFFER = 4, UA_NOTE_REOPEN = 8 };
 int ua_tick(void);
 const char *ua_note_text(int note, char *buf, int n);
+/* the devices closed, everything put back, the run's SUMMARY logged; the newer driver's safety net
+ * cleared (a run that never gets here turns that driver off for the app: kdrv.h) */
 void ua_stop(void);
 
 /* SETUP */
 void ua_cycle_device(int capture, int dir); /* AUTO (USB first), then each device */
 void ua_cycle_pair(int capture, int dir);   /* channels 1-2, 3-4... of a multichannel interface */
-void ua_cycle_buffer(int dir);              /* AUTO, 64, 128, 256, 512, 1024, 2048 */
+void ua_cycle_buffer(int dir);              /* AUTO, 32 (DUPLEX only: 64 elsewhere), 64, 128, ... 2048 */
 
 /* the round trip, measured: needs a cable from the output to the input (the effects go quiet for
  * about 2 s). ua_latency_result: 1 running, 2 done (ms set), -1 nothing came back, 0 not run */
@@ -92,5 +112,8 @@ typedef struct {
     int exact;                        /* the input read sample for sample (one interface, one clock) */
     unsigned slips;                   /* exact: whole-frame corrections, crossfaded */
     float latency_ms;                 /* input cushion + the output's buffering, roughly */
+    /* new in brickio 0.3 */
+    int native;                       /* DUPLEX on hw: in the interface's own format (<app>_NATIVE=0: never) */
+    int resampling;                   /* DUPLEX with ALSA converting the rate: the interface can't run it */
 } UaStatus;
 void ua_status(UaStatus *s);
