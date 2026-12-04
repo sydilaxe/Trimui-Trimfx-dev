@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The newer USB audio driver, for the app (part of brickio): see kdrv.h */
+#define _GNU_SOURCE
+#include "kdrv.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define OLD "snd-usb-audio"
+#define NEW "snd-usb-audio-bk"
+#define KO "snd-usb-audio-bk.ko"
+
+static char root[128], note[200];
+
+void kd_root(const char *r) { snprintf(root, sizeof root, "%s", r ? r : ""); }
+const char *kd_note(void) { return note; }
+
+static void drv(char *p, size_t n, const char *driver, const char *file)
+{
+    snprintf(p, n, "%s/sys/bus/usb/drivers/%s%s%s", root, driver, file ? "/" : "", file ? file : "");
+}
+
+int kd_loaded(void)
+{
+    char p[256];
+    struct stat st;
+    drv(p, sizeof p, NEW, NULL);
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int kd_load(const char *ko)
+{
+    if (kd_loaded()) {
+        snprintf(note, sizeof note, "%s loaded already", NEW);
+        return 0;
+    }
+    if (*root) { /* (the tests can't load a module) */
+        snprintf(note, sizeof note, "%s not loaded (a stand-in root)", NEW);
+        return -1;
+    }
+    if (!ko) ko = KO;
+    int fd = open(ko, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(note, sizeof note, "%s: %s: the built-in driver stays", ko, strerror(errno));
+        return -1;
+    }
+#ifdef SYS_finit_module
+    long r = syscall(SYS_finit_module, fd, "", 0);
+    int e = errno;
+#else
+    long r = -1;
+    int e = ENOSYS;
+#endif
+    close(fd);
+    if (r != 0 && e != EEXIST) {
+        /* ENOEXEC / EINVAL: another kernel than the one it was built for (dmesg says more) */
+        snprintf(note, sizeof note, "%s refused by the kernel (%s): the built-in driver stays", ko, strerror(e));
+        return -1;
+    }
+    snprintf(note, sizeof note, "%s loaded (Linux 5.15's USB audio driver)", NEW);
+    return 0;
+}
+
+static int write_to(const char *path, const char *s)
+{
+    int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t n = strlen(s);
+    int ok = write(fd, s, n) == (ssize_t)n;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+int kd_take(void)
+{
+    if (!kd_loaded()) return -1;
+    char p[256], names[16][64];
+    int n = 0;
+    drv(p, sizeof p, OLD, NULL);
+    DIR *d = opendir(p);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 16) {
+        size_t l = strlen(e->d_name);
+        if (strchr(e->d_name, ':') && l < sizeof names[0]) /* 1-1.2:1.0: an interface */
+            memcpy(names[n++], e->d_name, l + 1);
+    }
+    closedir(d);
+    if (!n) return 0;
+    /* all off the built-in driver first: its control interface lets its streams go with it */
+    drv(p, sizeof p, OLD, "unbind");
+    for (int i = 0; i < n; i++) write_to(p, names[i]);
+    /* then each to the new one: the control interface claims its streams and MIDI, which then answer busy */
+    drv(p, sizeof p, NEW, "bind");
+    for (int i = 0; i < n; i++) write_to(p, names[i]);
+    int moved = 0, back = 0;
+    struct stat st;
+    char q[256];
+    for (int i = 0; i < n; i++) {
+        drv(p, sizeof p, NEW, names[i]);
+        if (stat(p, &st) == 0) { moved++; continue; }
+        /* the new driver didn't take it: back to the built-in one, never left with none */
+        drv(q, sizeof q, OLD, "bind");
+        write_to(q, names[i]);
+        back++;
+    }
+    snprintf(note, sizeof note, "%d USB interface%s moved to %s%s", moved, moved == 1 ? "" : "s", NEW,
+             back ? ", the rest given back to the built-in driver" : "");
+    return moved;
+}

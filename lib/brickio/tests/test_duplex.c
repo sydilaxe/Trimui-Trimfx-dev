@@ -23,6 +23,13 @@ static void period(const float *cap, float *play, int frames, void *ud)
     for (int i = 0; i < frames * 2; i++) play[i] = 0.f;
     periods++;
 }
+static void period32(const float *cap, float *play, int frames, void *ud)
+{
+    (void)ud, (void)cap;
+    if (frames != 32) bad_frames++;
+    for (int i = 0; i < frames * 2; i++) play[i] = 0.f;
+    periods++;
+}
 static void lg(const char *tag, const char *fmt, ...)
 {
     va_list ap;
@@ -67,6 +74,30 @@ int main(void)
         struct timespec ts = {0, 100 * 1000 * 1000};
         nanosleep(&ts, NULL);
         CHECK(r || periods > 0, "playback only: periods came through (%d)", periods);
+        dx_stop();
+    }
+    /* 32 frames (0.67 ms at 48 kHz), DUPLEX only */
+    {
+        char err[200] = "";
+        periods = 0, bad_frames = 0;
+        DxConfig c = {"pcm:null", 2, 2, 32, 2, NULL, period32, NULL, lg, 48000};
+        int r = dx_start(&c, err, sizeof err);
+        CHECK(r == 0, "32 frames: starts (%s)", err);
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        CHECK(r || (periods > 0 && dx_frames() == 32 && !bad_frames), "32 frames a period (%d, %d periods)", dx_frames(), periods);
+        dx_stop();
+    }
+    /* native (hw: in the interface's own format, converted here): the null device takes S32 */
+    {
+        char err[200] = "";
+        periods = 0, bad_frames = 0;
+        DxConfig c = {"pcm:null", 2, 2, 64, 2, NULL, period, NULL, lg, 48000, 1, 1};
+        int r = dx_start(&c, err, sizeof err);
+        CHECK(r == 0 && dx_native(), "native: starts in the interface's own format (%s)", err);
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        CHECK(r || (periods > 0 && !bad_frames), "native: periods came through (%d)", periods);
         dx_stop();
     }
     char err[200] = "";

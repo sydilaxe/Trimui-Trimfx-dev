@@ -18,7 +18,8 @@ SDL_INC  := third_party/SDL2-2.30.9-headers
 VERSION  ?= $(shell sed -n 's/^\#define TFX_VERSION "\([^"]*\)".*/\1/p' src/main.c)
 DSP      := src/engine.c src/tone.c src/modu.c src/delay.c src/verb.c src/bloom.c src/midiverb2.c src/master/master.c
 # lib/brickio: USB audio and MIDI for the TrimUI apps, shared (see lib/brickio/README.md)
-BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c
+BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
+            lib/brickio/tune.c lib/brickio/kdrv.c
 SRC      := src/main.c $(DSP) src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
@@ -89,7 +90,7 @@ build/test_aring: lib/brickio/tests/test_aring.c lib/brickio/aring.c lib/brickio
 	$(HOST_CC) -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $@ lib/brickio/tests/test_aring.c lib/brickio/aring.c -lm
 build/test_duplex: lib/brickio/tests/test_duplex.c lib/brickio/duplex.c lib/brickio/duplex.h
 	@mkdir -p build
-	$(HOST_CC) -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $@ lib/brickio/tests/test_duplex.c lib/brickio/duplex.c -ldl -lpthread
+	$(HOST_CC) -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $@ lib/brickio/tests/test_duplex.c lib/brickio/duplex.c -ldl -lpthread -lm
 test: build/test_engine build/test_aring build/test_duplex
 	build/test_engine
 	build/test_aring
@@ -115,7 +116,7 @@ build/trimui/probe-iso: tools/probe-iso.c
 
 # --- the MustardOS package: <Name>/ with the binary, launch.sh, mux_launch.sh, wake_screen.sh, the glyph
 package: build/$(NAME)-mustardos.muxapp
-build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(shell find Apps/$(NAME) mustardos -type f) LICENSE README.md $(MBED_SRC)
+build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(shell find Apps/$(NAME) mustardos lib/brickio/kmod -type f) LICENSE README.md $(MBED_SRC)
 	rm -rf build/mux $@
 	mkdir -p build/mux/$(NAME)
 	cp -r Apps/$(NAME)/. build/mux/$(NAME)/
@@ -123,12 +124,13 @@ build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(she
 	rm -f build/mux/$(NAME)/state.txt build/mux/$(NAME)/log.txt build/mux/$(NAME)/midimap.txt build/mux/$(NAME)/audio.txt build/mux/$(NAME)/presets/slot*.txt
 	cp build/trimui/$(APP) build/mux/$(NAME)/$(APP)
 	cp build/trimui/probe-iso build/mux/$(NAME)/probe-iso
+	cp lib/brickio/kmod/snd-usb-audio-bk.ko lib/brickio/kmod/bk-usb-audio.sh build/mux/$(NAME)/ # brickio's newer USB audio driver (<APP>_DRIVER=bk in launch.sh loads it), and its script
 	cp LICENSE build/mux/$(NAME)/LICENSE.txt
 	cp src/master/LICENSE-SP1Master.txt build/mux/$(NAME)/
 	cp $(MBED_DIR)/LICENSE build/mux/$(NAME)/LICENSE-mbedtls.txt # the binary carries Mbed TLS (the updater)
 	cp README.md build/mux/$(NAME)/README.md
 	echo $(VERSION) > build/mux/$(NAME)/VERSION
-	chmod +x build/mux/$(NAME)/launch.sh build/mux/$(NAME)/mux_launch.sh build/mux/$(NAME)/wake_screen.sh build/mux/$(NAME)/$(APP) build/mux/$(NAME)/probe-gadget.sh build/mux/$(NAME)/probe-iso
+	chmod +x build/mux/$(NAME)/launch.sh build/mux/$(NAME)/mux_launch.sh build/mux/$(NAME)/wake_screen.sh build/mux/$(NAME)/$(APP) build/mux/$(NAME)/probe-gadget.sh build/mux/$(NAME)/probe-iso build/mux/$(NAME)/bk-usb-audio.sh
 	cd build/mux && zip -qr ../$(NAME)-mustardos.muxapp $(NAME)
 	@echo "$@: copy it into ARCHIVE/ on the MustardOS card and install it from the Archive Manager"
 

@@ -15,7 +15,11 @@ echo performance > $CPU/cpu0/cpufreq/scaling_governor 2>/dev/null
 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/lib"
 
 # Optional settings (remove the # to use one):
-# export TFX_BUFFER=256         # lower latency (512 by default; 1024 if it crackles)
+# export TFX_BUFFER=256         # lower latency (512 by default; 1024 if it crackles; 32 is the least)
+# export TFX_TUNE=1             # audio mode while it runs: full CPU speed, Wi-Fi off, other interrupts off the
+#                               #   audio cores (all put back on exit)
+# export TFX_DRIVER=bk          # Linux 5.15's USB audio driver (snd-usb-audio-bk.ko, beside this file) instead
+#                               #   of the 4.9 one built into the Brick: untested on hardware yet, see log.txt
 # export TFX_AUDIO=Scarlett     # output: the device whose name has this in it
 # export TFX_AUDIO=internal     # output: the speaker / headphones (by default they stay silent with no USB output)
 # export TFX_INPUT=Scarlett     # input: the same, for the capture side

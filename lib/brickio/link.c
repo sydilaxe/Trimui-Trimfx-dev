@@ -339,7 +339,7 @@ static int free_udc(char *udc, int n)
 
 static void on_wake(int s) { (void)s; }
 
-static int prio_want;
+static int prio_want = 70; /* real time by default, as the MIDI reader (midi_set_priority) */
 void link_follow_priority(int prio) { prio_want = prio < 0 ? 0 : prio > 99 ? 99 : prio; }
 
 static void *loop(void *arg)
