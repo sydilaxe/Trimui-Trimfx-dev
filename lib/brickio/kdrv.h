@@ -13,7 +13,14 @@
  *     ua_pin, before SDL_Init), and after a hot-plug (the built-in driver is first on the bus, so it
  *     takes a device plugged in later)
  *
- * The module stays loaded when the app ends (harmless: a restart unloads it). Root is needed. */
+ * The module stays loaded when the app ends (harmless: a restart unloads it). Root is needed.
+ *
+ * The safety net, as it's on by default: kd_guard, before loading, writes driver.run in the working
+ * folder, and kd_guard_clear (the app ending cleanly: ua_stop) removes it. Found at the next start, the
+ * run with the newer driver didn't end cleanly (the app crashed or was killed, or the Brick froze and
+ * was restarted: driver.run's boot id says which), so driver-off.txt is written, saying so, and the
+ * built-in driver is used from then on, until driver-off.txt is deleted or the app is told to
+ * (<APP>_DRIVER=bk) */
 #pragma once
 
 /* the module file (NULL: snd-usb-audio-bk.ko in the working folder); 0 loaded (or already), -1 not */
@@ -23,5 +30,10 @@ int kd_take(void);
 int kd_loaded(void);
 /* the last thing done or refused, one line, for the log */
 const char *kd_note(void);
+/* 1: go ahead (driver.run written), 0: the built-in driver this time (kd_note says why). force: past a
+ * driver-off.txt */
+int kd_guard(int force);
+/* the app ended cleanly (or loaded nothing): driver.run removed */
+void kd_guard_clear(void);
 /* the tests' stand-in for / (NULL on the Brick) */
 void kd_root(const char *root);

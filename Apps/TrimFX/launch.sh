@@ -16,10 +16,14 @@ export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/lib"
 
 # Optional settings (remove the # to use one):
 # export TFX_BUFFER=256         # lower latency (512 by default; 1024 if it crackles; 32 is the least)
-# export TFX_TUNE=1             # audio mode while it runs: full CPU speed, Wi-Fi off, other interrupts off the
-#                               #   audio cores (all put back on exit)
-# export TFX_DRIVER=bk          # Linux 5.15's USB audio driver (snd-usb-audio-bk.ko, beside this file) instead
-#                               #   of the 4.9 one built into the Brick: untested on hardware yet, see log.txt
+# Audio mode and the newer USB audio driver are on by default (log.txt: "audio mode:", "driver:", and
+# LATENCY / ISSUE / SUMMARY lines for the latency and any dropouts):
+# export TFX_TUNE=0             # no audio mode (full CPU speed, other interrupts off the audio cores, Wi-Fi
+#                               #   off once the update check is done; all put back on exit)
+# export TFX_WIFI=1             # audio mode, but Wi-Fi left on
+# export TFX_DRIVER=builtin     # the Brick's own 4.9 USB audio driver, not Linux 5.15's (snd-usb-audio-bk.ko).
+#                               #   A run with the newer one that doesn't end cleanly writes driver-off.txt and
+#                               #   turns it off: delete that file to try it again
 # export TFX_AUDIO=Scarlett     # output: the device whose name has this in it
 # export TFX_AUDIO=internal     # output: the speaker / headphones (by default they stay silent with no USB output)
 # export TFX_INPUT=Scarlett     # input: the same, for the capture side

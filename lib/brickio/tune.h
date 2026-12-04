@@ -7,7 +7,9 @@
  *     first), but the USB controllers': rtsys.h puts the interface's on the input thread's core, and
  *     turns its autosuspend off, by default
  *   - Wi-Fi off (MustardOS's network script: stop, then start again), unless the app keeps it, for
- *     HI5S sync: a radio on the SDIO bus is a source of interrupts and of bus traffic
+ *     HI5S sync: a radio on the SDIO bus is a source of interrupts and of bus traffic. From the start,
+ *     or (wifi_later) once the app says it's done with the network (tune_wifi(0): its update check),
+ *     and on again if it needs it back (tune_wifi(1))
  *
  * Everything changed is read first and put back afterwards, by a keeper: a small process forked by
  * tune_start that holds what was there and waits on a pipe from the app. The pipe closes when the
@@ -19,6 +21,7 @@
 typedef struct {
     unsigned keep_off;  /* cores (bit n: core n) interrupts are kept off: the audio threads' */
     int keep_wifi;      /* 1: Wi-Fi left as it is (an app syncing over HI5S) */
+    int wifi_later;     /* 1: Wi-Fi stays on until tune_wifi(0) (an update check first) */
     const char *root;   /* NULL on the Brick; the tests' stand-in for / */
 } TuneConfig;
 
@@ -28,5 +31,7 @@ int tune_start(const TuneConfig *c);
 /* puts it all back now (the keeper does, and is waited for) */
 void tune_stop(void);
 int tune_on(void);
+/* Wi-Fi off (0) or on again (1), now; nothing if it's kept or was off when the audio mode started */
+void tune_wifi(int on);
 /* what was done, one line, for the log: "governor performance (was ondemand) on 1 of 1, ..." */
 const char *tune_note(void);

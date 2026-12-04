@@ -57,10 +57,15 @@ typedef struct {
 } UaConfig;
 
 /* first thing, before SDL_Init: the audio threads get cores of their own, and every thread started
- * from here on (SDL's own: its device watch, its video) keeps to the others. With <app>_TUNE=1 the
- * audio mode starts here too (tune.h), and with <app>_DRIVER=bk the newer USB audio driver is loaded
- * and the interfaces moved to it (kdrv.h). app: the settings prefix */
+ * from here on (SDL's own: its device watch, its video) keeps to the others. The audio mode starts
+ * here too (tune.h; <app>_TUNE=0 not), and the newer USB audio driver is loaded and the interfaces
+ * moved to it (kdrv.h; <app>_DRIVER=builtin not, and its safety net: driver-off.txt). Both on by
+ * default from brickio 0.4. app: the settings prefix */
 void ua_pin(const char *app);
+/* the app is done with the network (0: its update check has answered, or it doesn't check): the audio
+ * mode turns Wi-Fi off now; 1: it needs it again (a check asked for in SETUP), on again. Until the first
+ * ua_wifi(0), Wi-Fi stays as it is (<app>_WIFI=0: off from the start; <app>_WIFI=1: never touched) */
+void ua_wifi(int on);
 /* the cores ua_pin gave the output and input threads (-1: none); 1 if pinned. An app with threads of
  * its own to place (a render-ahead thread, say) keeps them off these. <app>_CORES=out,in chooses them */
 int ua_cores(int *out, int *in);
@@ -68,11 +73,14 @@ int ua_cores(int *out, int *in);
 void ua_start(const UaConfig *c);
 /* each SDL event (hot-plug) */
 void ua_event(const SDL_Event *e);
-/* main thread, each frame: the watchdog, the buffer, the logs. Returns UA_NOTE_* bits for the app to
- * show (ua_note_text gives a line for each) */
+/* main thread, each frame: the watchdog, the buffer, the logs (through UaConfig.log: LATENCY each time
+ * it changes, ISSUE for each 10 s with dropouts, clips or reopens in it, SUMMARY at ua_stop). Returns
+ * UA_NOTE_* bits for the app to show (ua_note_text gives a line for each) */
 enum { UA_NOTE_GUARD = 1, UA_NOTE_UNGUARD = 2, UA_NOTE_BUFFER = 4, UA_NOTE_REOPEN = 8 };
 int ua_tick(void);
 const char *ua_note_text(int note, char *buf, int n);
+/* the devices closed, everything put back, the run's SUMMARY logged; the newer driver's safety net
+ * cleared (a run that never gets here turns that driver off for the app: kdrv.h) */
 void ua_stop(void);
 
 /* SETUP */

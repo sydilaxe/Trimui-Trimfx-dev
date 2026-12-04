@@ -15,6 +15,8 @@
 #define OLD "snd-usb-audio"
 #define NEW "snd-usb-audio-bk"
 #define KO "snd-usb-audio-bk.ko"
+#define RUN "driver.run"      /* in the working folder: a run with the newer driver, not ended yet */
+#define OFF "driver-off.txt"  /* ... and one that didn't end cleanly: the built-in driver from then on */
 
 static char root[128], note[200];
 
@@ -66,6 +68,49 @@ int kd_load(const char *ko)
     snprintf(note, sizeof note, "%s loaded (Linux 5.15's USB audio driver)", NEW);
     return 0;
 }
+
+static void boot_id(char *b, size_t n)
+{
+    char p[192];
+    snprintf(p, sizeof p, "%s/proc/sys/kernel/random/boot_id", root);
+    b[0] = 0;
+    FILE *f = fopen(p, "r");
+    if (f) {
+        if (!fgets(b, (int)n, f)) b[0] = 0;
+        fclose(f);
+    }
+    b[strcspn(b, "\r\n")] = 0;
+}
+
+int kd_guard(int force)
+{
+    char now[64], was[64] = "";
+    boot_id(now, sizeof now);
+    FILE *f = fopen(RUN, "r");
+    if (f) { /* the last run with it didn't get to kd_guard_clear */
+        if (!fgets(was, sizeof was, f)) was[0] = 0;
+        fclose(f);
+        was[strcspn(was, "\r\n")] = 0;
+        int restarted = *was && *now && strcmp(was, now);
+        FILE *o = fopen(OFF, "w");
+        if (o) {
+            fprintf(o, "The newer USB audio driver (%s) is off for this app: the last run with it %s.\n"
+                       "The built-in driver is used instead. Delete this file to try the newer one again.\n",
+                    NEW, restarted ? "ended with the Brick restarting (a freeze?)" : "didn't end cleanly (the app crashed or was stopped)");
+            fclose(o);
+        }
+        unlink(RUN);
+    }
+    if (!force && access(OFF, F_OK) == 0) {
+        snprintf(note, sizeof note, "the built-in driver: %s says the last run with %s didn't end cleanly (delete it to try again)", OFF, NEW);
+        return 0;
+    }
+    f = fopen(RUN, "w");
+    if (f) fprintf(f, "%s\n", now), fclose(f);
+    return 1;
+}
+
+void kd_guard_clear(void) { unlink(RUN); }
 
 static int write_to(const char *path, const char *s)
 {

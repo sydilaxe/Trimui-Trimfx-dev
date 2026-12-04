@@ -21,7 +21,8 @@
 static struct { char path[192]; char was[64]; } saved[MAXSAVED];
 static int nsaved;
 static char root[128], note[400];
-static int wifi_stop; /* the keeper stops Wi-Fi, and starts it again at the end */
+static int wifi_stop;  /* the keeper may stop Wi-Fi, and starts it again at the end if it did */
+static int wifi_later; /* ... only when the app asks (tune_wifi) */
 static int keep_fd = -1;
 static pid_t keeper;
 
@@ -208,15 +209,20 @@ static void keep(int fd)
     long maxfd = sysconf(_SC_OPEN_MAX);
     for (int i = 3; i < (maxfd > 0 && maxfd < 4096 ? maxfd : 4096); i++)
         if (i != fd) close(i);
-    if (wifi_stop) net("stop");
+    int off = 0; /* Wi-Fi stopped by the keeper, now */
+    if (wifi_stop && !wifi_later) net("stop"), off = 1;
     char b[16];
     for (;;) {
         ssize_t r = read(fd, b, sizeof b);
         if (r == 0 || (r < 0 && errno != EINTR)) break; /* the app has gone, or tune_stop */
+        for (ssize_t i = 0; i < r; i++) { /* the app's tune_wifi: w off, W on */
+            if (b[i] == 'w' && wifi_stop && !off) net("stop"), off = 1;
+            if (b[i] == 'W' && off) net("start"), off = 0;
+        }
     }
     put_back();
     /* Wi-Fi takes seconds to connect: started on its own, so the app's quit doesn't wait for it */
-    if (wifi_stop && fork() == 0) {
+    if (off && fork() == 0) {
         setsid();
         net("start");
     }
@@ -232,7 +238,7 @@ int tune_start(const TuneConfig *c)
         snprintf(note, sizeof note, "off: not root");
         return -1;
     }
-    nsaved = 0, wifi_stop = 0;
+    nsaved = 0, wifi_stop = 0, wifi_later = c->wifi_later;
     int pol;
     int gov = each("/sys/devices/system/cpu/cpufreq/policy*/scaling_governor", "performance", &pol);
     if (!pol) gov = each("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor", "performance", &pol);
@@ -245,7 +251,7 @@ int tune_start(const TuneConfig *c)
     if (!c->keep_wifi) {
         if (!wifi_up()) wifi = "Wi-Fi was off";
         else if (stat(p, &st) != 0) wifi = "Wi-Fi left on (no MustardOS network script)";
-        else wifi_stop = 1, wifi = "Wi-Fi off until the app ends";
+        else wifi_stop = 1, wifi = wifi_later ? "Wi-Fi off once the app's done with the network" : "Wi-Fi off until the app ends";
     }
     int pfd[2];
     if (pipe(pfd) < 0) {
@@ -286,4 +292,11 @@ void tune_stop(void)
 }
 
 int tune_on(void) { return keeper > 0; }
+
+void tune_wifi(int on)
+{
+    if (keeper <= 0 || !wifi_stop) return;
+    char c = on ? 'W' : 'w';
+    if (write(keep_fd, &c, 1) != 1) {}
+}
 const char *tune_note(void) { return note; }
