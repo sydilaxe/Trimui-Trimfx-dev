@@ -36,6 +36,7 @@
 #include "gfx.h"
 #include "midi.h"
 #include "usbaudio.h"
+#include "uapanel.h"
 #include "net.h"
 #include "update.h"
 #include "perflog.h"
@@ -216,7 +217,8 @@ enum { COL_TONE, COL_MOD, COL_DELAY, COL_VERB, COL_MASTER, NCOL };
 enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_D1, R_D2, R_D3, R_D4, R_MIX, NPROW };
 enum { MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
 enum { OV_NONE, OV_SETUP, OV_STICKS, OV_DEEP };
-enum { SR_INPUT, SR_INPAIR, SR_OUTPUT, SR_OUTPAIR, SR_BUFFER, SR_LATENCY, SR_SAVE, SR_LOAD, SR_FACTORY, SR_MIDI, SR_MIDIMAP, SR_CLOCK, SR_UPDATE, SR_LOG, SR_INIT, NSROW };
+/* the sound devices, buffer and latency test are on brickio's audio pop-up (hold MENU, or A on AUDIO) */
+enum { SR_AUDIO, SR_SAVE, SR_LOAD, SR_FACTORY, SR_MIDI, SR_MIDIMAP, SR_CLOCK, SR_UPDATE, SR_LOG, SR_INIT, NSROW };
 #define NXROW (3 + NAX * 2 * 2)
 static int col = COL_MOD, focus_mod = M_MOD;
 static int sel[NCOL] = {R_K1, R_K1, R_K1, R_K1, MR_IN};
@@ -489,11 +491,6 @@ static void adjust(int dir, int big)
     float step = big ? 0.05f : 0.01f;
     if (overlay == OV_SETUP) {
         switch (ov_sel[OV_SETUP]) {
-        case SR_INPUT: ua_cycle_device(1, dir); break;
-        case SR_OUTPUT: ua_cycle_device(0, dir); break;
-        case SR_INPAIR: ua_cycle_pair(1, dir); break;
-        case SR_OUTPAIR: ua_cycle_pair(0, dir); break;
-        case SR_BUFFER: ua_cycle_buffer(dir); break;
         case SR_SAVE: case SR_LOAD: preset_slot = (preset_slot + dir + 16) % 16; break;
         case SR_FACTORY: factory_pick = (factory_pick + dir + NFACTORY) % NFACTORY; break;
         case SR_CLOCK:
@@ -573,7 +570,7 @@ static void press_a(void)
 {
     if (overlay == OV_SETUP) {
         switch (ov_sel[OV_SETUP]) {
-        case SR_LATENCY: ua_latency_test(); toast("LATENCY TEST: A CABLE FROM OUTPUT TO INPUT"); return;
+        case SR_AUDIO: uap_open(1); return;
         case SR_SAVE: save_slot(preset_slot); break;
         case SR_LOAD: load_slot(preset_slot); break;
         case SR_FACTORY: {
@@ -771,10 +768,34 @@ static void move_row(int dir)
     *s = (*s + dir + n) % n;
 }
 
+/* brickio's audio pop-up: while it's up the buttons are its own (START still saves) */
+static int pop_button(BiButton b)
+{
+    static const int map[BI_COUNT] = {[BI_UP] = UAP_UP + 1, [BI_DOWN] = UAP_DOWN + 1, [BI_LEFT] = UAP_LEFT + 1,
+                                      [BI_RIGHT] = UAP_RIGHT + 1, [BI_A] = UAP_A + 1, [BI_B] = UAP_B + 1, [BI_X] = UAP_X + 1,
+                                      [BI_Y] = UAP_Y + 1, [BI_L1] = UAP_L1 + 1, [BI_R1] = UAP_R1 + 1};
+    if (!uap_is_open() || b == BI_START) return 0;
+    if (map[b]) uap_button(map[b] - 1);
+    return 1;
+}
+
 static void button(BiButton b, int down)
 {
+    /* MENU: held, brickio's audio pop-up; a tap quits (or closes the update prompt), as it is let go */
+    if (b == BI_MENU) {
+        if (held[b] == down) return;
+        held[b] = down;
+        if (down) uap_menu_press(SDL_GetTicks());
+        else if (uap_menu_release(SDL_GetTicks()) == UAP_MENU_QUIT) {
+            if (upd_open) update_button(b);
+            else running = 0;
+        }
+        return;
+    }
+    if (down && held[BI_MENU]) uap_menu_combo();
     held[b] = down;
     if (!down) return;
+    if (pop_button(b)) return;
     rep_at[b] = SDL_GetTicks() + 350;
     rep_n[b] = 0;
     if (upd_open) { update_button(b); return; }
@@ -829,7 +850,6 @@ static void button(BiButton b, int down)
     case BI_L3: base.freeze_dly ^= 1; toast("DELAY %s", base.freeze_dly ? "FROZEN" : "FLOWING"); break;
     case BI_R3: base.freeze_verb ^= 1; toast("REVERB %s", base.freeze_verb ? "FROZEN" : "FLOWING"); break;
     case BI_HOME: overlay = overlay ? OV_NONE : OV_SETUP; break;
-    case BI_MENU: running = 0; break;
     default: break;
     }
 }
@@ -1133,7 +1153,7 @@ static void repeats(void)
         rep_n[b]++;
         rep_at[b] = now + (rep_n[b] > 12 ? 30 : 70);
         if (b == BI_UP || b == BI_DOWN) move_row(b == BI_UP ? -1 : 1);
-        else if (!(overlay == OV_SETUP && ov_sel[OV_SETUP] <= SR_BUFFER) && !(col == COL_MASTER && !overlay && sel[col] == MR_SLOT))
+        else if (!(col == COL_MASTER && !overlay && sel[col] == MR_SLOT))
             adjust(b == BI_LEFT ? -1 : 1, rep_n[b] > 12);
     }
 }
@@ -1831,7 +1851,7 @@ static void draw_overlay(void)
     text_c(x + w / 4, y + 10, "SETUP", overlay == OV_SETUP ? C_TEXT : C_DIM, FONT_LARGE);
     text_c(x + 3 * w / 4, y + 10, "STICKS", overlay == OV_STICKS ? C_TEXT : C_DIM, FONT_LARGE);
     gfx_fill(overlay == OV_SETUP ? x + 40 : x + w / 2 + 40, y + 50, w / 2 - 80, 3, C_ACC);
-    gfx_text(x + 16, y + h - 30, "F1/F2 tab   up/down choose   left/right change   A do   B close", C_DIM, FONT_SMALL);
+    gfx_text(x + 16, y + h - 30, "F1/F2 tab   up/down choose   left/right change   A do   B close   hold MENU: audio", C_DIM, FONT_SMALL);
     int ry = y + 72;
     char lab[48], v[96];
     UaStatus ast;
@@ -1839,27 +1859,12 @@ static void draw_overlay(void)
     if (overlay == OV_SETUP) {
         for (int r = 0; r < NSROW; r++) {
             switch (r) {
-            case SR_INPUT: snprintf(lab, sizeof lab, "INPUT"); snprintf(v, sizeof v, "%s%s", ast.in_auto ? "AUTO: " : "", *ast.in_name ? ast.in_name : "NONE"); break;
-            case SR_INPAIR: snprintf(lab, sizeof lab, " IN CHANNELS"); snprintf(v, sizeof v, ast.in_ch > 2 ? "%d-%d OF %d  < >" : "%d-%d", 2 * ast.in_pair + 1, 2 * ast.in_pair + 2, ast.in_ch); break;
-            case SR_OUTPUT:
-                snprintf(lab, sizeof lab, "OUTPUT");
-                if (ast.guard) snprintf(v, sizeof v, "AUTO: NO USB, SPEAKER MUTED");
-                else snprintf(v, sizeof v, "%s%s", ast.out_auto ? "AUTO: " : "", *ast.out_name ? ast.out_name : "NONE");
+            case SR_AUDIO:
+                snprintf(lab, sizeof lab, "AUDIO");
+                if (ast.guard) snprintf(v, sizeof v, "NO USB, SPEAKER MUTED   SETTINGS (A / HOLD MENU)");
+                else snprintf(v, sizeof v, "%s  %d (%.1f MS)   SETTINGS (A / HOLD MENU)", *ast.out_name ? ast.out_name : "NONE", ast.buffer, ast.buffer / 48.f);
+                fit(v, w - 340);
                 break;
-            case SR_OUTPAIR: snprintf(lab, sizeof lab, " OUT CHANNELS"); snprintf(v, sizeof v, ast.out_ch > 2 ? "%d-%d OF %d  < >" : "%d-%d", 2 * ast.out_pair + 1, 2 * ast.out_pair + 2, ast.out_ch); break;
-            case SR_BUFFER:
-                snprintf(lab, sizeof lab, "BUFFER");
-                snprintf(v, sizeof v, "%s%d (%.1f MS)   LATENCY ~%.0f MS  < >", ast.buffer_auto ? "AUTO " : "", ast.buffer, ast.buffer / 48.f, ast.latency_ms);
-                break;
-            case SR_LATENCY: {
-                float ms = 0.f;
-                int lr = ua_latency_result(&ms);
-                snprintf(lab, sizeof lab, "LATENCY TEST");
-                if (lr == 1) snprintf(v, sizeof v, "MEASURING...");
-                else if (lr == 2) snprintf(v, sizeof v, "%.1f MS ROUND TRIP  AGAIN (A)", ms);
-                else if (lr < 0) snprintf(v, sizeof v, "NOTHING CAME BACK: CABLE?  (A)");
-                else snprintf(v, sizeof v, "CABLE OUT -> IN, THEN (A)");
-            } break;
             case SR_CLOCK:
                 snprintf(lab, sizeof lab, "MIDI CLOCK");
                 if (clock_mode == CLK_FOLLOW && ck_bpm > 0.f && SDL_GetTicks() - ck_seen < 1000) snprintf(v, sizeof v, "FOLLOW: IN %.1f BPM  < >", ck_bpm);
@@ -1959,6 +1964,9 @@ static uint64_t box_hash(int k, int m)
     return h | 1; /* never 0: 0 is "not drawn yet" */
 }
 
+static void pop_fill(int x, int y, int w, int h, unsigned rgb, void *ud) { (void)ud, gfx_fill(x, y, w, h, rgb); }
+static void pop_text(int x, int y, const char *t, unsigned rgb, void *ud) { (void)ud, gfx_text(x, y, t, rgb, FONT_SMALL); }
+
 static void draw(void)
 {
     if (!bg) make_bg();
@@ -2013,6 +2021,13 @@ static void draw(void)
         gfx_rect(bx, by, bw, 66, 2, ACCENT);
         text_c(W / 2, by + 6, l1, ACCENT, FONT_LARGE);
         text_c(W / 2, by + 40, l2, C_TEXT, FONT_SMALL);
+    }
+    if (uap_is_open()) {
+        static const UapDraw pd = {pop_fill, pop_text, 0, 0, 0, C_BG, C_LINE, C_ACC, C_TEXT, C_DIM, C_PANEL2, C_GOOD, C_BAD, NULL};
+        UapDraw d = pd;
+        d.cw = gfx_text_w("M", FONT_SMALL), d.lh = gfx_font_h(FONT_SMALL) + 6;
+        gfx_fill_a(0, 0, W, H, 0x000000, 150);
+        uap_draw(&d, 112, 60, W - 224, H - 120);
     }
     if (upd_open) {
         const UpdateStatus *u = update_status();
@@ -2190,6 +2205,13 @@ static void tour(const char *path)
     draw();
     shot(path, "learn");
     midi_learn = 0;
+    /* the audio pop-up over the board */
+    set_col(COL_MOD);
+    uap_open(1);
+    build_live(0.f);
+    draw();
+    shot(path, "audio");
+    uap_open(0);
     /* the update prompt, as if v9.9.9 were out */
     {
         UpdateStatus *u = update_status();
@@ -2224,6 +2246,12 @@ int main(int argc, char **argv)
         if (d && *d) snprintf(app_dir, sizeof app_dir, "%s", d);
     }
     perf_init("TFX", NULL); /* one build for the Brick and the Brick Pro */
+    {
+        static char pin_cfg[600]; /* the audio pop-up's audio mode and driver, read before they start */
+        snprintf(pin_cfg, sizeof pin_cfg, "%s/audio.txt", app_dir);
+        ua_settings(pin_cfg);
+        uap_set_title("TrimFX");
+    }
     ua_pin("TFX"); /* before any thread starts (the engine's helper, SDL's, MIDI's): they keep off the audio cores */
     perf_before_stat(log_input);
     if (env_int("TFX_MLOCK", 1) && mlockall(MCL_CURRENT | MCL_FUTURE) != 0) perf_log("START", "could not lock memory");
@@ -2320,6 +2348,7 @@ int main(int argc, char **argv)
                 button(ev[i].button, ev[i].down);
             }
         }
+        uap_menu_tick(SDL_GetTicks());
         {
             atomic_store(&midi_wake_pending, 0);
             MidiEv me[64];

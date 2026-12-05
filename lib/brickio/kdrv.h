@@ -35,5 +35,8 @@ const char *kd_note(void);
 int kd_guard(int force);
 /* the app ended cleanly (or loaded nothing): driver.run removed */
 void kd_guard_clear(void);
+/* driver-off.txt is there (a run with the newer driver didn't end cleanly); kd_forget removes it, to try again */
+int kd_blocked(void);
+void kd_forget(void);
 /* the tests' stand-in for / (NULL on the Brick) */
 void kd_root(const char *root);

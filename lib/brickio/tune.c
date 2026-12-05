@@ -24,6 +24,7 @@ static char root[128], note[400];
 static int wifi_stop;  /* the keeper may stop Wi-Fi, and starts it again at the end if it did */
 static int wifi_later; /* ... only when the app asks (tune_wifi) */
 static int keep_fd = -1;
+static int wifi_off; /* the app's side: Wi-Fi off now (the keeper's doing), as far as the app has asked */
 static pid_t keeper;
 
 /* ---------------------------------------------------------------- files */
@@ -274,6 +275,7 @@ int tune_start(const TuneConfig *c)
     close(pfd[0]);
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC); /* a program the app runs later doesn't hold the keeper up */
     keep_fd = pfd[1], keeper = k;
+    wifi_off = wifi_stop && !wifi_later;
     char govs[160];
     if (!pol) snprintf(govs, sizeof govs, "no cpufreq");
     else if (gov) snprintf(govs, sizeof govs, "governor performance (was %s) on %d of %d", saved[0].was, gov, pol);
@@ -288,7 +290,7 @@ void tune_stop(void)
     if (keeper <= 0) return;
     close(keep_fd);
     while (waitpid(keeper, NULL, 0) < 0 && errno == EINTR) {}
-    keep_fd = -1, keeper = 0, nsaved = 0;
+    keep_fd = -1, keeper = 0, nsaved = 0, wifi_off = 0;
 }
 
 int tune_on(void) { return keeper > 0; }
@@ -297,6 +299,9 @@ void tune_wifi(int on)
 {
     if (keeper <= 0 || !wifi_stop) return;
     char c = on ? 'W' : 'w';
+    wifi_off = !on;
     if (write(keep_fd, &c, 1) != 1) {}
 }
 const char *tune_note(void) { return note; }
+
+int tune_wifi_state(void) { return keeper > 0 && wifi_stop ? !wifi_off : -1; }

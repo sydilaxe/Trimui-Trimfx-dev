@@ -101,7 +101,8 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro.
 | SELECT | Tap tempo (RHYTHM, STUTTER). Hold for a second: MIDI LEARN on / off |
 | START | Save to the current preset slot |
 | HOME | Open / close SETUP (Brick Pro) |
-| MENU | Quit (the state is saved and comes back next time) |
+| MENU | Quit, as it's let go (the state is saved and comes back next time) |
+| Hold MENU | The audio pop-up: devices, buffer, latency test, audio mode, driver (see [Crackles, levels and the log](#crackles-levels-and-the-log)) |
 
 ![The STICKS overlay: the matrix and the sticks](docs/screen-sticks.png)
 
@@ -311,7 +312,7 @@ On an FX send the return must go back to the interface and nowhere else. TrimFX 
 interface's output by name, not the system's default. If there is no USB output (none plugged in,
 or it is pulled out mid-set), the default output is opened but kept **silent**. The top bar says
 `NO USB OUT: SPEAKER MUTED`, so the internal speaker never plays the effect and the mic never feeds
-it back. To use the speaker or headphones on purpose, choose them in **SETUP > OUTPUT**, or set
+it back. To use the speaker or headphones on purpose, choose them on the audio pop-up's **OUTPUT** (hold MENU), or set
 `TFX_AUDIO=internal` in `launch.sh`. An interface whose SDL name lacks "USB" is still recognised:
 TrimFX matches it against the cards the kernel's USB audio driver runs (`/proc/asound/cards`).
 
@@ -325,7 +326,7 @@ You can also run `make install SD=/path/to/card`.
 
 Plug the USB interface into the **top** USB-C port; use a powered hub if the interface draws
 more than ~500 mA. The first USB capture and playback devices are picked automatically, and
-SETUP > INPUT / OUTPUT chooses others. `launch.sh` lists the settings, such as a smaller buffer
+the audio pop-up (hold MENU) chooses others. `launch.sh` lists the settings, such as a smaller buffer
 for lower latency.
 
 ## Building
@@ -373,18 +374,27 @@ means TrimFX's output is hitting full scale: turn MASTER > OUT down. The top bar
 - the output thread (the effects) and the input thread each keep to a core of their own, the input
   at the higher priority so it never misses a period (`TFX_PIN=0` in `launch.sh` turns this off);
 - the audio threads run at real-time priority, and a device that stops is reopened;
-- **SETUP > LATENCY TEST** measures the true round trip: patch a cable from the interface's output to
-  its input and press A. The effects go quiet for about 2 s; the result shows in SETUP and the log.
+- the audio pop-up's **LATENCY** measures the true round trip: patch a cable from the interface's output
+  to its input and press A. The effects go quiet for about 2 s; the result shows on the pop-up and in the log.
 
-SETUP has the audio rows:
-- **INPUT / OUTPUT:** AUTO, or a device.
-- **IN / OUT CHANNELS:** the pair on a multichannel interface.
-- **BUFFER:** AUTO, or 64-2048 frames, with the round-trip latency estimated next to it. AUTO starts at
-  256 frames (about 30 ms round trip). It matches a longer period if the interface has one, and grows
-  a step if the output keeps running dry.
+**The audio pop-up** (hold **MENU** anywhere, or A on **SETUP > AUDIO**) has the sound settings, the same
+in every TrimUI app on brickio. The effects keep running under it. Up / down choose a row, left / right (or
+Y / X) change it, A runs it, B or MENU closes it:
+- **OUTPUT / INPUT:** AUTO, or a device.
+- **OUT CH / IN CH:** the pair on a multichannel interface.
+- **BUFFER:** AUTO, or 32-2048 frames, with the delay it makes. AUTO starts at 256 frames (about 30 ms
+  round trip). It matches a longer period if the interface has one, and grows a step if the output keeps
+  running dry. **A keeps the buffer running now** (AUTO's, after it grew) as that interface's own, so the
+  next start begins with one that works.
+- **LATENCY:** the round trip, with a cable (above).
+- **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from the
+  next start.
+- **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
 
-The line under the rows shows the format the hardware runs, DIRECT or SHARED, real-time on or not,
-the clock drift being followed, and the counters.
+Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
+dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;
+`TFX_TUNE`, `TFX_DRIVER` and `TFX_BUFFER` in `launch.sh` still win. SETUP's **AUDIO** row shows the
+output and buffer, and the lines under SETUP still show the hardware and the counters.
 
 The top bar says **AUDIO DROPOUT** for 3 s whenever the input ran dry or skipped, or the output was
 late.

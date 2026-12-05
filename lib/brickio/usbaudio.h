@@ -86,6 +86,7 @@ void ua_stop(void);
 /* SETUP */
 void ua_cycle_device(int capture, int dir); /* AUTO (USB first), then each device */
 void ua_cycle_pair(int capture, int dir);   /* channels 1-2, 3-4... of a multichannel interface */
+void ua_keep_buffer(void);                  /* the buffer running now kept as this interface's (saved) */
 void ua_cycle_buffer(int dir);              /* AUTO, 32 (DUPLEX only: 64 elsewhere), 64, 128, ... 2048 */
 
 /* the round trip, measured: needs a cable from the output to the input (the effects go quiet for
@@ -117,3 +118,20 @@ typedef struct {
     int resampling;                   /* DUPLEX with ALSA converting the rate: the interface can't run it */
 } UaStatus;
 void ua_status(UaStatus *s);
+
+/* For the pop-up (uapanel.h), new in brickio 0.5. The audio mode and the driver chosen there are kept in audio.txt
+ * (tune=, driver=); <app>_TUNE / <app>_DRIVER in the environment win over them (ua_*_forced) */
+void ua_settings(const char *path); /* before ua_pin: where audio.txt is (UaConfig.settings; default: audio.txt in
+                                     * the working folder), so ua_pin can read the two choices */
+int ua_tune_state(void);   /* the audio mode is on now */
+int ua_tune_next(void);    /* ... and will be at the next start */
+int ua_tune_forced(void);  /* <app>_TUNE set: the environment decides */
+void ua_set_tune(int on);  /* off: put back now; on: from the next start */
+int ua_driver_state(void); /* the newer USB audio driver is in use now */
+int ua_driver_next(void);  /* ... and will be at the next start (0 after a crash: ua_driver_blocked) */
+int ua_driver_forced(void);
+int ua_driver_blocked(void); /* driver-off.txt: a run with it didn't end cleanly */
+void ua_set_driver(int on);  /* from the next start; on also deletes driver-off.txt */
+int ua_wifi_state(void);   /* -1 not the audio mode's to change (the app keeps it, or no audio mode); 0 off; 1 on.
+                            * ua_wifi changes it */
+int ua_no_input(void);     /* UaConfig.no_input: a synth, no input opened */

@@ -111,6 +111,8 @@ int kd_guard(int force)
 }
 
 void kd_guard_clear(void) { unlink(RUN); }
+int kd_blocked(void) { return access(OFF, F_OK) == 0; }
+void kd_forget(void) { unlink(OFF); }
 
 static int write_to(const char *path, const char *s)
 {
