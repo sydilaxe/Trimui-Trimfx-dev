@@ -21,6 +21,7 @@
 #include "tune.h"
 #include "kdrv.h"
 #include "rtsys.h"
+#include "blocktime.h"
 
 static int rate_hz = 48000; /* UaConfig.rate */
 #define RATE rate_hz
@@ -81,6 +82,7 @@ static RtsIrq irq_saved;
 static int tuned_card = -1;
 static char mem_note[96];
 static void tune_card(const char *dev);
+static void restore_pm(void);
 
 static void lg(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void lg(const char *tag, const char *fmt, ...)
@@ -222,11 +224,26 @@ static void driver_for(const char *app)
 
 void ua_wifi(int on) { tune_wifi(on); }
 
+/* the app ending without ua_stop (a return from main, exit() from a menu): what ua_stop puts back, put back, and
+ * the newer driver's run marked clean, so a normal quit isn't taken for a crash (driver-off.txt). A crash or a
+ * kill never gets here, which is what the safety net counts on. Not in a child the app forked */
+static pid_t pin_pid;
+static void at_exit(void)
+{
+    if (getpid() != pin_pid) return;
+    if (kdrv_on) kd_guard_clear();
+    rts_irq_restore(&irq_saved), restore_pm();
+    rts_noidle_close(&noidle_fd);
+    tune_stop();
+}
+
 void ua_pin(const char *app)
 {
     static int done;
     if (done) return;
     done = 1;
+    pin_pid = getpid();
+    atexit(at_exit);
     load_choices();
     pin_cores(app);
     tune_for(app);
@@ -319,6 +336,15 @@ static void lt_step(const float *in, float *out, int frames)
     }
 }
 
+/* the time each block stands for (blocktime.h): updated by the audio thread before the app's process, read
+ * by the app from inside it (ua_block_time) */
+static BlockTime btime;
+void ua_block_time(uint64_t *t0, double *ns_per_frame)
+{
+    if (t0) *t0 = btime.t0;
+    if (ns_per_frame) *ns_per_frame = btime.npf;
+}
+
 void ua_latency_test(void) { atomic_store(&lt_req, 1); }
 int ua_latency_result(float *ms)
 {
@@ -364,6 +390,7 @@ static void out_cb(void *ud, Uint8 *stream, int len)
     int live = atomic_load_explicit(&have_in, memory_order_acquire);
     int on = live ? ar_pull(&ring, in, frames, atomic_load_explicit(&in_block, memory_order_relaxed), t) : 0;
     if (!live) memset(in, 0, sizeof(float) * 2 * (size_t)frames);
+    bt_update(&btime, t, frames, RATE);
     cfg.process(in, out, frames, on, cfg.ud);
     lt_step(in, out, frames);
     memset(stream, 0, (size_t)len);
@@ -380,7 +407,8 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
     static float in[MAXFR * 2], out[MAXFR * 2];
     if (!ftz) flush_denormals(), ftz = 1;
     if (frames > MAXFR) frames = MAXFR;
-    atomic_store_explicit(&last_call_ns, now_ns(), memory_order_relaxed);
+    uint64_t woke = now_ns(); /* (the input's period has just come in: the block's stretch ends here) */
+    atomic_store_explicit(&last_call_ns, woke, memory_order_relaxed);
     atomic_fetch_add_explicit(&out_calls, 1, memory_order_relaxed);
     int ch = atomic_load_explicit(&in_ch, memory_order_relaxed), a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2, b = a + 1, clips = 0;
     if (b >= ch) a = 0, b = ch > 1 ? 1 : 0; /* a pair the interface hasn't: the first; mono: both */
@@ -393,6 +421,7 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
         in[2 * i] = x, in[2 * i + 1] = y;
     }
     if (clips) atomic_fetch_add_explicit(&ring.clips, (unsigned)clips, memory_order_relaxed);
+    bt_update(&btime, woke, frames, RATE);
     cfg.process(in, out, frames, ch > 0, cfg.ud);
     lt_step(in, out, frames);
     int och = atomic_load_explicit(&out_ch, memory_order_relaxed);
@@ -674,19 +703,39 @@ static int duplex_wanted(const char *o, const char *i)
 
 /* a USB card opened: kept awake, and its controller's interrupt on the audio's spare core (the input
  * thread's: idle under DUPLEX, and the one the interrupt wakes with two streams), off the screen's */
+/* the card's autosuspend setting as it was, to put back: by ua_stop, by the exit hook, and (the audio mode on)
+ * by its keeper however the app ends */
+static char pm_path[PATH_MAX + 32], pm_was[16];
+static void keep_pm(const char *path, const char *was)
+{
+    snprintf(pm_path, sizeof pm_path, "%s", path), snprintf(pm_was, sizeof pm_was, "%s", was);
+    tune_remember(path, was);
+}
+static void restore_pm(void)
+{
+    if (*pm_path && *pm_was) rts_write_file(pm_path, pm_was);
+    pm_path[0] = pm_was[0] = 0;
+}
+
 static void tune_card(const char *dev)
 {
     int usb, card = card_of(dev, &usb);
     if (card < 0 || !usb || card == tuned_card) return;
     tuned_card = card;
     if (usbpm_on) {
-        int a = rts_usb_awake(card);
+        restore_pm(); /* (the last card's) */
+        int a = rts_usb_awake_kept(card, keep_pm);
         if (a > 0) lg("AUDIO", "card %d: USB autosuspend off", card);
     }
     if (irq_on && in_core >= 0) {
         char note[120];
         rts_irq_restore(&irq_saved); /* (the last card's, as it was) */
         rts_irq_steer(card, in_core, &irq_saved, note, sizeof note);
+        for (int i = 0; i < irq_saved.n; i++) { /* the keeper puts them back too, even after a crash */
+            char p[64];
+            snprintf(p, sizeof p, "/proc/irq/%d/smp_affinity_list", irq_saved.e[i].irq);
+            tune_remember(p, irq_saved.e[i].was);
+        }
         lg("AUDIO", "%s", note);
     }
 }
@@ -1112,7 +1161,7 @@ void ua_stop(void)
     dx_stop(), duplex_on = 0;
     if (out_dev) SDL_CloseAudioDevice(out_dev), out_dev = 0;
     if (in_dev) SDL_CloseAudioDevice(in_dev), in_dev = 0;
-    rts_irq_restore(&irq_saved), tuned_card = -1;
+    rts_irq_restore(&irq_saved), restore_pm(), tuned_card = -1;
     rts_noidle_close(&noidle_fd);
     started = 0;
     tune_stop(); /* (and if the app never gets here, the keeper puts it back as it ends) */

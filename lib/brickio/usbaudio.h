@@ -37,6 +37,7 @@
  * but a status check each frame. */
 #pragma once
 #include <SDL2/SDL.h>
+#include <stdint.h>
 
 typedef struct {
     const char *app;   /* settings prefix: <app>_BUFFER, <app>_AUDIO, <app>_INPUT */
@@ -92,6 +93,19 @@ void ua_cycle_buffer(int dir);              /* AUTO, 32 (DUPLEX only: 64 elsewhe
 /* the round trip, measured: needs a cable from the output to the input (the effects go quiet for
  * about 2 s). ua_latency_result: 1 running, 2 done (ms set), -1 nothing came back, 0 not run */
 void ua_latency_test(void);
+
+/* from inside the process callback only: the moment (CLOCK_MONOTONIC ns) this block's frame 0 stands for, and
+ * the ns a frame, so an event stamped with that clock goes on its own frame (frame i is t0 + i * ns_per_frame).
+ * With midi_poll_block, a synth plays each note a fixed time after it arrived, with no jitter:
+ *
+ *     uint64_t t0; double npf; MidiEv ev[64]; int at[64];
+ *     ua_block_time(&t0, &npf);
+ *     int n = midi_poll_block(ev, at, 64, t0, npf, frames);
+ *     for each event: render up to at[i], apply ev[i]; then render the rest
+ *
+ * The block stands for the stretch of time that has just ended (on the direct thread, as the input's period
+ * came in), steadied across callbacks (blocktime.h) */
+void ua_block_time(uint64_t *t0, double *ns_per_frame);
 int ua_latency_result(float *ms);
 
 typedef struct {

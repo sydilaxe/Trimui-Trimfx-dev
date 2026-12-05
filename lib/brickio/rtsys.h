@@ -25,6 +25,15 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+/* the audio mode (tune.c), if the app links it: a weak reference, so a module built without tune.c (an
+ * app with MIDI and no audio) still links, and sees it off */
+int tune_on(void) __attribute__((weak));
+
+/* a real-time thread's priority under the audio mode: the audio threads go to 90-92, above MustardOS's
+ * PipeWire (88), so the threads that take the music in and send its clock out go just above PipeWire too
+ * (89), still below the audio. Off (prio 0: as other threads), it stays off */
+static inline int rts_prio(int prio) { return prio > 0 && tune_on && tune_on() ? 89 : prio; }
+
 #ifndef MCL_ONFAULT
 #define MCL_ONFAULT 4 /* (Linux 4.4; glibc headers before 2.27 lack it) */
 #endif
@@ -87,8 +96,9 @@ static inline int rts_write_file(const char *path, const char *s)
     return w == (ssize_t)strlen(s) ? 0 : -1;
 }
 
-/* 1: set now, 0: already on, -1 not USB or refused */
-static inline int rts_usb_awake(int card)
+/* 1: set now, 0: already on, -1 not USB or refused. keep (or NULL): told the file and what was in it, before
+ * it is changed, so it can be put back (tune_remember) */
+static inline int rts_usb_awake_kept(int card, void (*keep)(const char *path, const char *was))
 {
     char dir[PATH_MAX], p[PATH_MAX + 32], was[16] = "";
     if (card < 0 || !rts_usb_dir(card, dir, sizeof dir)) return -1;
@@ -96,8 +106,10 @@ static inline int rts_usb_awake(int card)
     FILE *f = fopen(p, "r");
     if (f) { if (fgets(was, sizeof was, f)) was[strcspn(was, "\r\n")] = 0; fclose(f); }
     if (!strcmp(was, "on")) return 0;
+    if (keep && *was) keep(p, was);
     return rts_write_file(p, "on") == 0 ? 1 : -1;
 }
+static inline int rts_usb_awake(int card) { return rts_usb_awake_kept(card, NULL); }
 
 /* ---------------------------------------------------------------- the USB controller's interrupt */
 #define RTS_IRQS 4

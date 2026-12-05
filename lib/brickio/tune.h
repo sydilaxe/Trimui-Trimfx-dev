@@ -35,5 +35,9 @@ int tune_on(void);
 void tune_wifi(int on);
 /* -1: not the audio mode's to change (kept, was off, or no audio mode); 0 off now; 1 on */
 int tune_wifi_state(void);
+/* a file the app changed itself after tune_start (rtsys.h: the USB controller's interrupt, its autosuspend), and
+ * what was there before: the keeper puts it back too when the app ends, however it ends. The first value told
+ * for a path is the one kept. Nothing without the audio mode */
+void tune_remember(const char *path, const char *was);
 /* what was done, one line, for the log: "governor performance (was ondemand) on 1 of 1, ..." */
 const char *tune_note(void);

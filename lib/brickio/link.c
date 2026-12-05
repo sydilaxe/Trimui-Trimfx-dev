@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "link.h"
 #include "blink.h"
+#include "rtsys.h"
 #include <sys/ioctl.h>
 #include <linux/usbdevice_fs.h>
 
@@ -346,7 +347,7 @@ static void *loop(void *arg)
 {
     (void)arg;
     if (prio_want > 0) {
-        struct sched_param sp = {.sched_priority = prio_want};
+        struct sched_param sp = {.sched_priority = rts_prio(prio_want)}; /* (89 under the audio mode) */
         if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
             fprintf(stderr, "link: reader at normal priority (real time refused)\n");
     }

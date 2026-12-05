@@ -36,6 +36,13 @@ typedef struct {
 int midi_start(const char *pattern, void (*wake)(void));
 /* the messages queued since the last call, up to max (any thread, one reader) */
 int midi_poll(MidiEv *out, int max);
+/* from the audio thread, sample-accurate: the messages that arrived in the stretch of time this block stands for
+ * (ua_block_time gives t0 and ns_per_frame), oldest first, each with the frame it falls on (frame[i],
+ * 0..frames-1; one that came before the stretch, as after a stall, on 0); later ones stay queued for the next
+ * block. Each message is then heard a fixed time after it arrived (a block, plus the output's latency), where
+ * taking them at the start of whichever block comes next moves each by up to a block. Use it or midi_poll, from
+ * one thread: they share the one queue */
+int midi_poll_block(MidiEv *out, int *frame, int max, uint64_t t0, double ns_per_frame, int frames);
 /* one whole message out to every open device that takes it; how many devices took it (sent, or waiting
  * for a port that couldn't take it at once). Any thread; never blocks */
 int midi_send(const uint8_t *bytes, int n);
