@@ -335,7 +335,7 @@ static int watch_ports(void)
 static void *reader(void *arg)
 {
     (void)arg;
-    int prio = atomic_load(&prio_want);
+    int prio = rts_prio(atomic_load(&prio_want)); /* (89 under the audio mode) */
     if (prio > 0) {
         struct sched_param sp = {.sched_priority = prio};
         int e = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
@@ -429,6 +429,23 @@ int midi_poll(MidiEv *out, int max)
     return n;
 }
 
+int midi_poll_block(MidiEv *out, int *frame, int max, uint64_t t0, double ns_per_frame, int frames)
+{
+    if (frames <= 0 || ns_per_frame <= 0) return 0;
+    uint64_t until = t0 + (uint64_t)((double)frames * ns_per_frame + 0.5);
+    unsigned r = atomic_load_explicit(&qr, memory_order_relaxed), w = atomic_load_explicit(&qw, memory_order_acquire);
+    int n = 0;
+    while (r != w && n < max) {
+        const MidiEv *e = &q[r & (QSIZE - 1)];
+        if (e->t_ns >= until) break; /* this block's stretch ends here: the rest are the next's */
+        double f = e->t_ns <= t0 ? 0.0 : (double)(e->t_ns - t0) / ns_per_frame;
+        if (frame) frame[n] = f >= (double)(frames - 1) ? frames - 1 : (int)f;
+        out[n++] = *e, r++;
+    }
+    atomic_store_explicit(&qr, r, memory_order_release);
+    return n;
+}
+
 int midi_send(const uint8_t *bytes, int n) { return midi_send_except(-1, bytes, n); }
 
 int midi_send_except(int skip, const uint8_t *bytes, int n)
@@ -491,7 +508,7 @@ static pthread_cond_t ck_cond = PTHREAD_COND_INITIALIZER;
 static void *clock_thread(void *arg)
 {
     (void)arg;
-    struct sched_param sp = {.sched_priority = 60};
+    struct sched_param sp = {.sched_priority = rts_prio(60)};
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     int sending = 0;
     uint64_t next = 0;

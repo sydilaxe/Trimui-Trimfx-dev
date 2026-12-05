@@ -201,6 +201,18 @@ static void put_back(void)
     nsaved = 0;
 }
 
+/* (the keeper) one more file to put back, told by the app (tune_remember): the first value seen for a path
+ * is the one there before the app */
+static void remember(const char *path, const char *was)
+{
+    for (int i = 0; i < nsaved; i++)
+        if (!strcmp(saved[i].path, path)) return;
+    if (nsaved == MAXSAVED || strlen(path) >= sizeof saved[0].path) return;
+    snprintf(saved[nsaved].path, sizeof saved[0].path, "%.191s", path);
+    snprintf(saved[nsaved].was, sizeof saved[0].was, "%.63s", was);
+    nsaved++;
+}
+
 static void keep(int fd)
 {
     prctl(PR_SET_NAME, "brickio-tune", 0, 0, 0);
@@ -212,11 +224,21 @@ static void keep(int fd)
         if (i != fd) close(i);
     int off = 0; /* Wi-Fi stopped by the keeper, now */
     if (wifi_stop && !wifi_later) net("stop"), off = 1;
-    char b[16];
+    char b[256], rec[260];
+    int rn = -1; /* in a record (tune_remember's "S<path>\t<was>\n"): its length so far */
     for (;;) {
         ssize_t r = read(fd, b, sizeof b);
         if (r == 0 || (r < 0 && errno != EINTR)) break; /* the app has gone, or tune_stop */
-        for (ssize_t i = 0; i < r; i++) { /* the app's tune_wifi: w off, W on */
+        for (ssize_t i = 0; i < r; i++) {
+            if (rn >= 0) {
+                if (b[i] != '\n') { if (rn < (int)sizeof rec - 1) rec[rn++] = b[i]; continue; }
+                rec[rn] = 0, rn = -1;
+                char *tab = strchr(rec, '\t');
+                if (tab) *tab = 0, remember(rec, tab + 1);
+                continue;
+            }
+            if (b[i] == 'S') rn = 0;
+            /* the app's tune_wifi: w off, W on */
             if (b[i] == 'w' && wifi_stop && !off) net("stop"), off = 1;
             if (b[i] == 'W' && off) net("start"), off = 0;
         }
@@ -303,5 +325,13 @@ void tune_wifi(int on)
     if (write(keep_fd, &c, 1) != 1) {}
 }
 const char *tune_note(void) { return note; }
+
+void tune_remember(const char *path, const char *was)
+{
+    if (keeper <= 0 || !path || !was || strchr(path, '\n') || strchr(was, '\n') || strchr(path, '\t')) return;
+    char rec[300];
+    int n = snprintf(rec, sizeof rec, "S%s\t%s\n", path, was);
+    if (n > 0 && n < (int)sizeof rec && write(keep_fd, rec, (size_t)n) != n) {} /* (one write under PIPE_BUF: whole) */
+}
 
 int tune_wifi_state(void) { return keeper > 0 && wifi_stop ? !wifi_off : -1; }

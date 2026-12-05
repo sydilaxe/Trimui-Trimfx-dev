@@ -15,6 +15,7 @@
 #include "link.h"
 #include "linkpos.h"
 #include "midi.h"
+#include "rtsys.h"
 
 static McioConfig cfg;
 static atomic_int src_dev = -1; /* the MIDI port the clock comes in on (relayed clock skips it) */
@@ -160,7 +161,7 @@ static atomic_int running;
 static void *loop(void *arg)
 {
     (void)arg;
-    struct sched_param sp = {.sched_priority = cfg.prio > 0 ? cfg.prio : 45};
+    struct sched_param sp = {.sched_priority = rts_prio(cfg.prio > 0 ? cfg.prio : 45)}; /* (89 under the audio mode) */
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
         fprintf(stderr, "mclockio: the clock thread at normal priority (real time refused)\n");
     struct timespec next;
