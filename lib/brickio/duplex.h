@@ -32,7 +32,8 @@ typedef struct {
                         * here, no plug layer; plughw as before when the interface won't (the rate) */
 } DxConfig;
 
-/* opens, configures and starts; 0 on success (why not in err otherwise) */
+/* opens, configures and starts; 0 on success. It tries native (hw:) then plughw, each linked then not, and
+ * keeps the first that starts; otherwise err has what each said ("plughw: start: Broken pipe; ...") */
 int dx_start(const DxConfig *c, char *err, int n);
 void dx_stop(void);
 int dx_alive(void);           /* the thread is running (0 once the device has gone) */
@@ -45,3 +46,6 @@ unsigned dx_periods_done(void);
  * every 64 periods): out, from a frame written to it being heard; in, frames come in but not yet
  * read. 0 until known. Their sum plus a period is the round trip, the interface's converters apart */
 int dx_held(int *out, int *in);
+/* converting the rate: the period, at or above want, that is whole frames at both rates (44100 on a
+ * 48000 Hz interface: 147, 294...); want itself when the rates are the same or no such period is near */
+unsigned long dx_whole_period(unsigned long want, unsigned app_rate, unsigned hw_rate);

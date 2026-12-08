@@ -23,7 +23,9 @@ static Dev dev;
 static Made mk;
 static volatile unsigned dseq, mseq;
 static double requested, silent;
-static int rate_ = 48000, latency_;
+static int rate_ = 48000;
+static double latency_;          /* frames, as used now (moves towards lat_want; written with dseq) */
+static int lat_want;             /* frames, as last set (any thread: read with __atomic) */
 
 static void wbegin(volatile unsigned *s)
 {
@@ -39,6 +41,7 @@ void aclock_init(int rate, int latency_frames)
     wbegin(&mseq);
     rate_ = rate > 0 ? rate : 48000;
     latency_ = latency_frames > 0 ? latency_frames : 0;
+    __atomic_store_n(&lat_want, (int)latency_, __ATOMIC_RELAXED);
     dev.ok = 0;
     mk.ok = 0;
     mk.made = 0;
@@ -69,9 +72,19 @@ void aclock_request(uint64_t now_us, int frames)
     }
     d.f0 = requested - silent;
     requested += frames;
+    /* a new latency is taken gradually, 1/64 of the time going by (a 2.7 ms change over ~170 ms): what
+     * is timed by the heard position (the clock out) speeds up or slows down by under 2 %, never jumps */
+    double want = (double)__atomic_load_n(&lat_want, __ATOMIC_RELAXED), lat = latency_, most = frames / 64.0;
+    lat = want > lat + most ? lat + most : want < lat - most ? lat - most : want;
     wbegin(&dseq);
     dev = d;
+    latency_ = lat;
     wend(&dseq);
+}
+
+void aclock_set_latency(int latency_frames)
+{
+    __atomic_store_n(&lat_want, latency_frames > 0 ? latency_frames : 0, __ATOMIC_RELAXED);
 }
 
 void aclock_silence(int frames)
@@ -103,10 +116,12 @@ int aclock_position(uint64_t t_us, double *pos)
 {
     Dev d;
     Made m;
+    double lat;
     unsigned s;
     do {
         s = __atomic_load_n(&dseq, __ATOMIC_ACQUIRE);
         d = dev;
+        lat = latency_;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     } while ((s & 1) || s != __atomic_load_n(&dseq, __ATOMIC_RELAXED));
     do {
@@ -119,7 +134,7 @@ int aclock_position(uint64_t t_us, double *pos)
     double x = ((double)t_us - d.t0) / (d.t1 - d.t0); /* requests since this one */
     if (x > 25.0 || x < -25.0)
         return 0; /* the sound has stopped, or the time is far off */
-    double heard = d.f0 + x * d.frames - latency_;
+    double heard = d.f0 + x * d.frames - lat;
     *pos = m.pos - (m.made - heard) * m.spf;
     return 1;
 }

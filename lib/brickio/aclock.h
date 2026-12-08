@@ -15,6 +15,10 @@
 /* rate in Hz; latency = frames between the device asking for a frame and
  * the speaker playing it (the driver's queue) */
 void aclock_init(int rate, int latency_frames);
+/* a new latency (frames) without starting over: taken gradually, so the position heard (and what is timed
+ * by it, the clock out) never jumps. For a latency that changes while the sound runs (brickio's figure
+ * settling, a measurement); aclock_init only when the device opens. New in brickio 0.6.1 */
+void aclock_set_latency(int latency_frames);
 /* the audio device's callback: call first thing, with the frames it wants */
 void aclock_request(uint64_t now_us, int frames);
 /* the device played `frames` of silence nobody made (a dropout) */
