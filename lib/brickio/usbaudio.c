@@ -1048,6 +1048,9 @@ int ua_tick(void)
         int ci = card_of(in_name, &usb), co = card_of(out_name, &usb);
         if (ci >= 0 && read_hw(ci, 1, hw_in, sizeof hw_in, &pc)) lg("HW", "in:  card %d: %s", ci, hw_in);
         if (co >= 0 && read_hw(co, 0, hw_out, sizeof hw_out, &pp)) lg("HW", "out: card %d: %s", co, hw_out);
+        /* 5.15's low-latency playback: on, or why not (the built-in driver, mmap through plughw, implicit feedback) */
+        char ll[200];
+        if (co >= 0 && *hw_out && kd_lowlat(co, ll, sizeof ll) >= 0) lg("AUDIO", "driver: %s", ll);
         /* DIRECT must have opened this card's stream; if it didn't, the shared path for this device */
         if ((direct_out && co >= 0 && !*hw_out) || (direct_in && ci >= 0 && !*hw_in)) {
             snprintf(direct_failed, sizeof direct_failed, "%s", direct_out && !*hw_out ? out_name : in_name);
