@@ -38,5 +38,11 @@ void kd_guard_clear(void);
 /* driver-off.txt is there (a run with the newer driver didn't end cleanly); kd_forget removes it, to try again */
 int kd_blocked(void);
 void kd_forget(void);
+/* whether card's playback gets 5.15's low-latency mode (what was just written goes out in the next USB
+ * packets, rather than through a queue filled a few ms ahead), for the log: 1 on, 0 off (the built-in
+ * driver, the module's lowlatency=N, implicit feedback, or an mmap stream: ALSA's plug layer drives the
+ * card by mmap when it converts the format), -1 not known (the playback not open, not a USB card). why:
+ * one line saying which. Read once the playback has started: hw_params says how it's written. New in 0.6.1 */
+int kd_lowlat(int card, char *why, int n);
 /* the tests' stand-in for / (NULL on the Brick) */
 void kd_root(const char *root);

@@ -742,7 +742,7 @@ static void tune_card(const char *dev)
 
 static int start_duplex(const char *o, const char *i)
 {
-    char keep_o[128], keep_i[128], id[48], rates[96], err[200];
+    char keep_o[128], keep_i[128], id[48], rates[96], err[400];
     snprintf(keep_o, sizeof keep_o, "%s", o), snprintf(keep_i, sizeof keep_i, "%s", i ? i : "");
     if (out_dev) SDL_CloseAudioDevice(out_dev), out_dev = 0; /* the card is one stream each way: SDL's go first */
     if (in_dev) SDL_CloseAudioDevice(in_dev), in_dev = 0;
@@ -886,6 +886,8 @@ static struct {
     unsigned u, s, d, ic, oc, r, sl; /* the counters at the window's start */
     unsigned tu, ts, td, tic, toc, tr, tsl, windows; /* the run's totals, and its windows with issues */
     float lat;                     /* the latency last logged (ms; 0: none yet) */
+    Uint32 lat_at;                 /* when */
+    float lmin, lmax;              /* the run's least and most (ms; lmax 0: none yet) */
     int lt_seen;                   /* the cable loop's last result logged (microseconds) */
     uint64_t t0;
     char path[96];
@@ -902,7 +904,7 @@ static unsigned grew(unsigned now, unsigned *was)
 static void path_text(const UaStatus *s, char *b, size_t n)
 {
     if (s->duplex)
-        snprintf(b, n, "%s, %d frames x %d periods%s%s", s->have_input ? "DUPLEX" : "PLAYBACK", s->buffer, dx_periods_now,
+        snprintf(b, n, "%s, %d frames x %d periods%s%s", s->have_input ? "DUPLEX" : "PLAYBACK", dx_frames(), dx_periods_now,
                  kdrv_on ? ", driver " NEW_DRIVER : "", s->resampling ? ", ALSA converting the rate" : "");
     else
         snprintf(b, n, "%s, %d frames%s", s->direct_out ? "DIRECT" : "shared (dmix)", s->buffer, kdrv_on ? ", driver " NEW_DRIVER : "");
@@ -916,11 +918,23 @@ static void watch(Uint32 now)
     char path[96];
     path_text(&s, path, sizeof path);
     int ho, hi;
-    if (s.latency_ms > 0.f && (fabsf(s.latency_ms - wl.lat) >= 0.5f || strcmp(path, wl.path))) {
-        wl.lat = s.latency_ms;
+    /* logged as the path opens or changes, then only when it has moved by a period or more, and at most
+     * every 10 s: the figure is steady (ua_status), and the log shows where it settles, not each step */
+    float per_ms = (float)(duplex_on ? dx_frames() : buffer) * 1000.f / RATE, step_ms = per_ms > 0.5f ? per_ms : 0.5f;
+    int new_path = strcmp(path, wl.path) != 0;
+    if (s.latency_ms > 0.f && (new_path || (fabsf(s.latency_ms - wl.lat) >= step_ms && (Sint32)(now - wl.lat_at) >= 10000))) {
+        wl.lat = s.latency_ms, wl.lat_at = now;
         snprintf(wl.path, sizeof wl.path, "%s", path);
-        lg("LATENCY", "%s ~%.1f ms %s (%s)", s.have_input ? "round trip" : "out", s.latency_ms,
-           duplex_on && dx_held(&ho, &hi) ? "measured, the interface's converters not included" : "estimated", path);
+        if (s.have_input)
+            lg("LATENCY", "round trip ~%.1f ms %s: in %.1f + out %.1f, the interface's converters apart (%s)", s.latency_ms,
+               duplex_on && dx_held(&ho, &hi) ? "measured" : "estimated", s.in_ms, s.out_ms, path);
+        else
+            lg("LATENCY", "out ~%.1f ms %s, the interface's converters apart (%s)", s.latency_ms,
+               duplex_on && dx_held(&ho, &hi) ? "measured" : "estimated", path);
+    }
+    if (s.latency_ms > 0.f) {
+        if (!wl.lmax || s.latency_ms < wl.lmin) wl.lmin = s.latency_ms;
+        if (s.latency_ms > wl.lmax) wl.lmax = s.latency_ms;
     }
     int us = atomic_load(&lt_result_us);
     if (atomic_load(&lt_state) == LT_IDLE && !atomic_load(&lt_req) && us != wl.lt_seen) {
@@ -1034,6 +1048,9 @@ int ua_tick(void)
         int ci = card_of(in_name, &usb), co = card_of(out_name, &usb);
         if (ci >= 0 && read_hw(ci, 1, hw_in, sizeof hw_in, &pc)) lg("HW", "in:  card %d: %s", ci, hw_in);
         if (co >= 0 && read_hw(co, 0, hw_out, sizeof hw_out, &pp)) lg("HW", "out: card %d: %s", co, hw_out);
+        /* 5.15's low-latency playback: on, or why not (the built-in driver, mmap through plughw, implicit feedback) */
+        char ll[200];
+        if (co >= 0 && *hw_out && kd_lowlat(co, ll, sizeof ll) >= 0) lg("AUDIO", "driver: %s", ll);
         /* DIRECT must have opened this card's stream; if it didn't, the shared path for this device */
         if ((direct_out && co >= 0 && !*hw_out) || (direct_in && ci >= 0 && !*hw_in)) {
             snprintf(direct_failed, sizeof direct_failed, "%s", direct_out && !*hw_out ? out_name : in_name);
@@ -1154,8 +1171,8 @@ void ua_stop(void)
     if (started) {
         double min = (double)(now_ns() - wl.t0) / 60e9;
         lg("SUMMARY", "%.1f min: %u output dropouts, %u input underruns, %u skips, %u clips in / %u out, %u reopens, %u slips; "
-           "%u of the 10 s windows had an issue; latency ~%.1f ms (%s)", min, wl.td, wl.tu, wl.ts, wl.tic, wl.toc, wl.tr, wl.tsl,
-           wl.windows, wl.lat, *wl.path ? wl.path : "never opened");
+           "%u of the 10 s windows had an issue; latency ~%.1f ms, %.1f-%.1f over the run (%s)", min, wl.td, wl.tu, wl.ts, wl.tic, wl.toc,
+           wl.tr, wl.tsl, wl.windows, wl.lat, wl.lmin, wl.lmax, *wl.path ? wl.path : "never opened");
     }
     if (kdrv_on) kd_guard_clear(); /* a clean end: the newer driver stays on for the next start */
     dx_stop(), duplex_on = 0;
@@ -1262,13 +1279,24 @@ void ua_status(UaStatus *s)
     s->exact = atomic_load(&ring.exact) && in_dev, s->slips = atomic_load(&ring.slips);
     unsigned per = atomic_load(&hw_period_a);
     float outbuf = 2.f * (float)((int)per > buffer ? (int)per : buffer);
-    s->latency_ms = (float)(s->cushion + outbuf) * 1000.f / RATE;
+    /* the cushion the ring holds, not its level this instant: that swings by a capture buffer with every
+     * burst, and a latency that jumps several times a second moves everything timed by it (an app's clock
+     * out, its sampler's input) */
+    unsigned tgt = atomic_load(&ring.target);
+    if (tgt && in_dev) s->cushion = tgt; /* (so latency_ms less the cushion is the output's part, as before) */
+    s->in_ms = in_dev ? (float)s->cushion * 1000.f / RATE : 0.f;
+    s->out_ms = outbuf * 1000.f / RATE;
+    s->latency_ms = s->in_ms + s->out_ms;
     if (duplex_on) { /* a period in, what the output queues: no cushion */
         int fr = dx_frames();
         s->cushion = 0, s->margin = 0, s->drift_ppm = 0, s->exact = 1, s->slips = 0;
-        s->latency_ms = (float)fr * (float)(cfg.no_input ? dx_periods_now : 1 + dx_periods_now) * 1000.f / RATE; /* playback only: no period in */
-        int ho, hi; /* measured, once known: what each direction holds, the driver's queue included */
-        if (dx_held(&ho, &hi)) s->latency_ms = (float)(cfg.no_input ? ho : ho + (hi > 0 ? hi : 0) + fr) * 1000.f / RATE;
+        /* a period in (none playback only), what the output queues; measured, once known: what each direction
+         * holds, the driver's queue included */
+        s->in_ms = cfg.no_input ? 0.f : (float)fr * 1000.f / RATE;
+        s->out_ms = (float)fr * (float)dx_periods_now * 1000.f / RATE;
+        int ho, hi;
+        if (dx_held(&ho, &hi)) s->out_ms = (float)ho * 1000.f / RATE, s->in_ms = cfg.no_input ? 0.f : (float)((hi > 0 ? hi : 0) + fr) * 1000.f / RATE;
+        s->latency_ms = s->in_ms + s->out_ms;
         s->have_input = !cfg.no_input;
         s->native = dx_native(), s->resampling = dx_resampling();
     }

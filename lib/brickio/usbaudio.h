@@ -122,14 +122,20 @@ typedef struct {
     int rt;                           /* the audio threads: 1 real-time, -1 refused, 0 not yet */
     char hw_in[64], hw_out[64];       /* "S24_3LE 48000 Hz 2 ch, period 1024" */
     unsigned underruns, skips, dropouts, in_clips, out_clips, reopens;
-    unsigned cushion, margin;         /* frames */
+    unsigned cushion, margin;         /* frames: the input's cushion as the ring holds it (0.6.1: the level it
+                                       * steers to, not the level this instant), and its margin for jitter */
     int drift_ppm;
     int exact;                        /* the input read sample for sample (one interface, one clock) */
     unsigned slips;                   /* exact: whole-frame corrections, crossfaded */
-    float latency_ms;                 /* input cushion + the output's buffering, roughly */
+    float latency_ms;                 /* the round trip: what the input and the output hold (the
+                                       * interface's own converters apart); out alone without an input */
     /* new in brickio 0.3 */
     int native;                       /* DUPLEX on hw: in the interface's own format (<app>_NATIVE=0: never) */
     int resampling;                   /* DUPLEX with ALSA converting the rate: the interface can't run it */
+    /* new in brickio 0.6.1: latency_ms in its two parts (with an input; out_ms alone without). Steady:
+     * they change with the path, the buffer or the DUPLEX measurement, not with each callback */
+    float in_ms, out_ms;              /* from the sound arriving to the app having it; from the app's
+                                       * frame to the interface (the interface's own converters apart) */
 } UaStatus;
 void ua_status(UaStatus *s);
 

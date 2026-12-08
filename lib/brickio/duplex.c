@@ -37,6 +37,7 @@ static struct {
     int (*hw_rate)(snd_pcm_t *, snd_pcm_hw_params_t *, unsigned *, int *);
     int (*hw_period)(snd_pcm_t *, snd_pcm_hw_params_t *, uframes *, int *);
     int (*hw_buffer)(snd_pcm_t *, snd_pcm_hw_params_t *, uframes *);
+    int (*hw_periods)(snd_pcm_t *, snd_pcm_hw_params_t *, unsigned *, int *);
     int (*hw_apply)(snd_pcm_t *, snd_pcm_hw_params_t *);
     int (*hw_get_period)(const snd_pcm_hw_params_t *, uframes *, int *);
     int (*hw_get_buffer)(const snd_pcm_hw_params_t *, uframes *);
@@ -71,6 +72,7 @@ static int load(char *err, int n)
     SYM(hw_channels, "snd_pcm_hw_params_set_channels") SYM(hw_resample, "snd_pcm_hw_params_set_rate_resample")
     SYM(hw_rate, "snd_pcm_hw_params_set_rate_near") SYM(hw_period, "snd_pcm_hw_params_set_period_size_near")
     SYM(hw_buffer, "snd_pcm_hw_params_set_buffer_size_near") SYM(hw_apply, "snd_pcm_hw_params")
+    SYM(hw_periods, "snd_pcm_hw_params_set_periods_near")
     SYM(hw_get_period, "snd_pcm_hw_params_get_period_size") SYM(hw_get_buffer, "snd_pcm_hw_params_get_buffer_size")
     SYM(sw_malloc, "snd_pcm_sw_params_malloc") SYM(sw_free, "snd_pcm_sw_params_free") SYM(sw_current, "snd_pcm_sw_params_current")
     SYM(sw_start, "snd_pcm_sw_params_set_start_threshold") SYM(sw_avail, "snd_pcm_sw_params_set_avail_min")
@@ -99,43 +101,103 @@ static int prime_on;                         /* after a start: the output kept f
 static int native_on, resampling;            /* hw: in the interface's format; ALSA converting the rate */
 static char devname[96];
 
-/* one direction: the format (float through plughw; native: the interface's own integer format on hw:),
- * the interface's channels, the rate, the period. The rate exactly if the interface runs it; if not, and
- * resampling is allowed (plughw only), ALSA's rate plugin converts it here, on the direct path, rather
- * than the app falling back to two streams (which convert it with the same plugin, and add a cushion).
- * The buffer: the output's kept to what it queues, the input's roomier (it costs no latency: each period
- * is read the moment it is in). *fmt: what was set; *resampled: 1 if converting */
-static int setup(snd_pcm_t *p, int ch, unsigned want_rate, int native, int allow_resample, int *fmt, int *resampled, uframes *period,
-                 uframes buffer, uframes *got_buffer, char *err, int n, const char *what)
+/* the step that failed last, for the log ("buffer", "start"...) */
+static const char *step;
+
+/* a fresh configuration space: access, format, channels and the rate (rs: ALSA may convert it). *rate in:
+ * what is wanted, out: what was set (the interface's nearest, with rs 0) */
+static int hw_base(snd_pcm_t *p, int ch, int native, int rs, unsigned *rate, int *fmt, snd_pcm_hw_params_t **out)
 {
     static const int NATIVE[] = {FORMAT_S32_LE, FORMAT_S24_3LE, FORMAT_S24_LE, FORMAT_S16_LE};
     snd_pcm_hw_params_t *hw = NULL;
+    int e, dir = 0;
+    step = "memory";
+    if ((e = A.hw_malloc(&hw)) < 0) return e;
+    step = "access";
+    if ((e = A.hw_any(p, hw)) < 0 || (e = A.hw_access(p, hw, ACCESS_RW_INTERLEAVED)) < 0) goto fail;
+    step = "format";
+    if (native) {
+        e = -EINVAL;
+        for (unsigned i = 0; i < sizeof NATIVE / sizeof NATIVE[0] && e < 0; i++)
+            if ((e = A.hw_format(p, hw, NATIVE[i])) == 0) *fmt = NATIVE[i];
+        if (e < 0) goto fail;
+    } else if ((e = A.hw_format(p, hw, FORMAT_FLOAT_LE)) < 0) goto fail;
+    else *fmt = FORMAT_FLOAT_LE;
+    step = "channels";
+    if ((e = A.hw_channels(p, hw, (unsigned)ch)) < 0) goto fail;
+    step = "rate";
+    if ((e = A.hw_resample(p, hw, (unsigned)rs)) < 0 || (e = A.hw_rate(p, hw, rate, &dir)) < 0) goto fail;
+    *out = hw;
+    return 0;
+fail:
+    A.hw_free(hw);
+    return e;
+}
+
+static unsigned gcd_u(unsigned a, unsigned b)
+{
+    while (b) { unsigned t = a % b; a = b, b = t; }
+    return a;
+}
+
+/* converting the rate: a period that is whole frames on both sides (44100 on a 48000 Hz interface: 147
+ * frames are exactly 160 there), the least of them at or above the one asked for. Otherwise the interface's
+ * period is rounded (128 frames: 139.3, made 140) and the two sides tick at different rates: the app falls
+ * a little behind every period, and ALSA's plug may refuse the period outright (EINVAL) */
+uframes dx_whole_period(uframes want, unsigned app_rate, unsigned hw_rate)
+{
+    if (!app_rate || !hw_rate || app_rate == hw_rate) return want;
+    unsigned unit = app_rate / gcd_u(app_rate, hw_rate);
+    if (unit > 1024) return want; /* no whole period near: as asked */
+    uframes k = (want + unit - 1) / unit;
+    return (k ? k : 1) * unit;
+}
+
+/* one direction: the format (float through plughw; native: the interface's own integer format on hw:),
+ * the interface's channels, the rate, the period. The rate exactly if the interface runs it; if not, and
+ * resampling is allowed (plughw only), ALSA's rate plugin converts it here, on the direct path, rather
+ * than the app falling back to two streams (which convert it with the same plugin, and add a cushion),
+ * with a whole period each side (dx_whole_period). The buffer: mult periods (the output's kept to what it
+ * queues, the input's roomier: it costs no latency, each period is read the moment it is in); an interface
+ * that won't take that buffer size is asked for the number of periods instead. *fmt: what was set;
+ * *resampled: 1 if converting; on failure err says which direction, which step and why */
+static int setup(snd_pcm_t *p, int ch, unsigned want_rate, int native, int allow_resample, int *fmt, int *resampled, uframes *period,
+                 unsigned mult, uframes *got_buffer, char *err, int n, const char *what)
+{
+    snd_pcm_hw_params_t *hw = NULL;
     snd_pcm_sw_params_t *sw = NULL;
-    unsigned rate = want_rate;
+    unsigned hw_rate = want_rate, rate;
     int dir = 0, e = 0;
-    uframes buf = buffer;
     *resampled = 0;
-    for (int rs = 0; rs <= (allow_resample && !native); rs++) {
-        if (hw) A.hw_free(hw), hw = NULL;
+    if ((e = hw_base(p, ch, native, 0, &hw_rate, fmt, &hw)) < 0) goto fail;
+    rate = hw_rate;
+    if (rate != want_rate && allow_resample && !native) {
+        A.hw_free(hw), hw = NULL;
         rate = want_rate;
-        if ((e = A.hw_malloc(&hw)) < 0) goto fail;
-        if ((e = A.hw_any(p, hw)) < 0 || (e = A.hw_access(p, hw, ACCESS_RW_INTERLEAVED)) < 0) goto fail;
-        if (native) {
-            e = -22;
-            for (unsigned i = 0; i < sizeof NATIVE / sizeof NATIVE[0] && e < 0; i++)
-                if ((e = A.hw_format(p, hw, NATIVE[i])) == 0) *fmt = NATIVE[i];
-            if (e < 0) goto fail;
-        } else if ((e = A.hw_format(p, hw, FORMAT_FLOAT_LE)) < 0) goto fail;
-        else *fmt = FORMAT_FLOAT_LE;
-        if ((e = A.hw_channels(p, hw, (unsigned)ch)) < 0 || (e = A.hw_resample(p, hw, (unsigned)rs)) < 0 || (e = A.hw_rate(p, hw, &rate, &dir)) < 0)
-            goto fail;
-        if (rate == want_rate) { *resampled = rs; break; }
+        if ((e = hw_base(p, ch, native, 1, &rate, fmt, &hw)) < 0) goto fail;
+        *resampled = rate == want_rate;
     }
-    if (rate != want_rate) { snprintf(err, (size_t)n, "%s: the interface runs %u Hz, not %u", what, rate, want_rate); A.hw_free(hw); return -1; }
-    if ((e = A.hw_period(p, hw, period, &dir)) < 0 || (e = A.hw_buffer(p, hw, &buf)) < 0 || (e = A.hw_apply(p, hw)) < 0) goto fail;
+    if (rate != want_rate) { snprintf(err, (size_t)n, "%s: the interface runs %u Hz, not %u", what, hw_rate, want_rate); A.hw_free(hw); return -1; }
+    const uframes ask = *resampled ? dx_whole_period(*period, want_rate, hw_rate) : *period;
+    for (int pass = 0;; pass++) { /* 0: the buffer's size; 1: the number of periods */
+        uframes pr = ask, buf = ask * mult;
+        unsigned np = mult;
+        dir = 0;
+        step = "period";
+        e = A.hw_period(p, hw, &pr, &dir);
+        if (e >= 0) step = pass ? "periods" : "buffer", e = pass ? A.hw_periods(p, hw, &np, &dir) : A.hw_buffer(p, hw, &buf);
+        if (e >= 0) step = "hw params", e = A.hw_apply(p, hw);
+        if (e >= 0) break;
+        if (pass) goto fail;
+        /* the space as it was before the refusal, and the other way */
+        A.hw_free(hw), hw = NULL;
+        unsigned r2 = *resampled ? want_rate : hw_rate;
+        if ((e = hw_base(p, ch, native, *resampled, &r2, fmt, &hw)) < 0) goto fail;
+    }
     A.hw_get_period(hw, period, &dir);
     if (got_buffer) A.hw_get_buffer(hw, got_buffer);
     A.hw_free(hw), hw = NULL;
+    step = "sw params";
     if ((e = A.sw_malloc(&sw)) < 0 || (e = A.sw_current(p, sw)) < 0) goto fail;
     A.sw_start(p, sw, (uframes)1 << 30); /* never by itself: dx starts both together */
     A.sw_avail(p, sw, *period);
@@ -143,7 +205,7 @@ static int setup(snd_pcm_t *p, int ch, unsigned want_rate, int native, int allow
     A.sw_free(sw);
     return 0;
 fail:
-    snprintf(err, (size_t)n, "%s: %s", what, A.strerror(e));
+    snprintf(err, (size_t)n, "%s: %s: %s", what, step, A.strerror(e));
     if (hw) A.hw_free(hw);
     if (sw) A.sw_free(sw);
     return -1;
@@ -214,18 +276,22 @@ static void from_float(const float *src, int fmt, void *dst, size_t n)
  * period, left a full-speed interface's driver short at 128 frames and made it worse). */
 static int restart(void)
 {
+    int e;
     if (cap && linked) A.drop(cap);
     else {
         if (cap) A.drop(cap);
         A.drop(play);
     }
-    if (A.prepare(play) < 0 || (cap && A.prepare(cap) < 0)) return -1;
+    step = "prepare";
+    if ((e = A.prepare(play)) < 0 || (cap && (e = A.prepare(cap)) < 0)) return e;
+    step = "fill";
     for (int k = 0; k < periods; k++)
-        if (A.writei(play, silence, (uframes)frames) < 0) return -1;
+        if ((e = (int)A.writei(play, silence, (uframes)frames)) < 0) return e;
     prime_on = cap != NULL;
+    step = "start";
     if (cap && linked) return A.start(cap);
-    int e = A.start(play);
-    return cap ? A.start(cap) : e;
+    if ((e = A.start(play)) < 0) return e;
+    return cap ? A.start(cap) : 0;
 }
 
 static uint64_t mono_ms(void)
@@ -260,6 +326,9 @@ static int prime(void)
         A.wait(cap, 1);
     }
 }
+
+/* a reading folded into the average: an eighth of the way (the first as it is; -1: none yet) */
+static int held_avg(int was, int now) { return was < 0 ? now : was + (now - was + (now > was ? 4 : -4)) / 8; }
 
 static int gone(int e) { return e == -ENODEV || e == -EBADFD || e == -EIO || e == -ENOENT; }
 
@@ -303,10 +372,11 @@ static void *loop(void *arg)
             continue;
         }
         atomic_fetch_add_explicit(&done, 1, memory_order_relaxed);
-        if ((n++ & 63) == 0) { /* now and then: what each direction holds, for the log */
+        if ((n++ & 63) == 0) { /* now and then: what each direction holds, averaged (USB's packets move each
+                                * reading by up to a millisecond; the latency it gives shouldn't move with them) */
             sframes d;
-            if (A.delay(play, &d) == 0) atomic_store_explicit(&out_held, (int)d, memory_order_relaxed);
-            if (cap && A.delay(cap, &d) == 0) atomic_store_explicit(&in_held, (int)d, memory_order_relaxed);
+            if (A.delay(play, &d) == 0) atomic_store_explicit(&out_held, held_avg(atomic_load_explicit(&out_held, memory_order_relaxed), (int)d), memory_order_relaxed);
+            if (cap && A.delay(cap, &d) == 0) atomic_store_explicit(&in_held, held_avg(atomic_load_explicit(&in_held, memory_order_relaxed), (int)d), memory_order_relaxed);
         }
     }
     atomic_store(&alive, 0);
@@ -332,20 +402,53 @@ static void close_all(void)
 static int open_streams(const char *dev, int native, unsigned rate, uframes *pp, uframes *cp, char *err, int n)
 {
     int e;
-    if ((e = A.open(&play, dev, ST_PLAYBACK, 0)) < 0) { snprintf(err, (size_t)n, "output %s: %s", dev, A.strerror(e)); play = NULL; return -1; }
+    if ((e = A.open(&play, dev, ST_PLAYBACK, 0)) < 0) { snprintf(err, (size_t)n, "output: open: %s", A.strerror(e)); play = NULL; return -1; }
     if (cfg.ch_in > 0 && (e = A.open(&cap, dev, ST_CAPTURE, 0)) < 0) {
-        snprintf(err, (size_t)n, "input %s: %s", dev, A.strerror(e));
+        snprintf(err, (size_t)n, "input: open: %s", A.strerror(e));
         cap = NULL, close_streams();
         return -1;
     }
     int rs_out = 0, rs_in = 0;
     out_size = 0, fmt_in = fmt_out = FORMAT_FLOAT_LE;
-    if (setup(play, cfg.ch_out, rate, native, cfg.resample, &fmt_out, &rs_out, pp, *pp * (uframes)periods, &out_size, err, n, "output") < 0 ||
-        (cap && setup(cap, cfg.ch_in, rate, native, cfg.resample, &fmt_in, &rs_in, cp, *cp * 8, NULL, err, n, "input") < 0)) {
+    if (setup(play, cfg.ch_out, rate, native, cfg.resample, &fmt_out, &rs_out, pp, (unsigned)periods, &out_size, err, n, "output") < 0 ||
+        (cap && setup(cap, cfg.ch_in, rate, native, cfg.resample, &fmt_in, &rs_in, cp, 8, NULL, err, n, "input") < 0)) {
         close_streams();
         return -1;
     }
     resampling = rs_out || rs_in;
+    return 0;
+}
+
+/* one way of running both: native (hw:) or plughw, the two streams linked (one start) or not. 0, or -1
+ * with everything closed and err saying what failed */
+static int attempt(const DxConfig *c, int native, int want_link, unsigned rate, char *err, int n)
+{
+    const size_t dn = sizeof devname;
+    if (!strncmp(c->card, "pcm:", 4)) snprintf(devname, dn, "%s", c->card + 4); /* (tests: any PCM, e.g. "pcm:null") */
+    else snprintf(devname, dn, "%s:CARD=%s,DEV=0", native ? "hw" : "plughw", c->card);
+    uframes pp = (uframes)c->frames, cp = (uframes)c->frames;
+    native_on = native;
+    if (open_streams(devname, native, rate, &pp, &cp, err, n) < 0) { native_on = 0; return -1; }
+    if (!cap) cp = pp;
+    if (pp != cp) { snprintf(err, (size_t)n, "the periods differ (output %lu, input %lu)", pp, cp); close_all(); native_on = 0; return -1; }
+    frames = (int)pp;
+    if (!out_size) out_size = pp * (uframes)periods;
+    cbuf = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), sizeof(float));
+    pbuf = calloc((size_t)frames * (size_t)c->ch_out, sizeof(float));
+    silence = calloc((size_t)frames * (size_t)c->ch_out, 4); /* (zero in every format; 4 bytes a sample at most) */
+    if (native) {
+        craw = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), 4);
+        praw = calloc((size_t)frames * (size_t)c->ch_out, 4);
+    }
+    if (!cbuf || !pbuf || !silence || (native && (!craw || !praw))) { snprintf(err, (size_t)n, "out of memory"); close_all(); native_on = 0; return -1; }
+    linked = want_link && cap && A.link(cap, play) == 0;
+    atomic_store(&xruns, 0), atomic_store(&done, 0), atomic_store(&out_held, -1), atomic_store(&in_held, -1);
+    int e = restart();
+    if (e < 0) {
+        snprintf(err, (size_t)n, "%s: %s", step, A.strerror(e));
+        close_all(), native_on = 0;
+        return -1;
+    }
     return 0;
 }
 
@@ -355,51 +458,24 @@ int dx_start(const DxConfig *c, char *err, int n)
     if (load(err, n) < 0) return -1;
     cfg = *c;
     periods = c->periods >= 3 ? 3 : 2;
-    char *dev = devname;
-    const size_t dn = sizeof devname;
-    int test_pcm = !strncmp(c->card, "pcm:", 4); /* (tests: any PCM, e.g. "pcm:null") */
     unsigned rate = c->rate > 0 ? (unsigned)c->rate : 48000u;
-    uframes pp = (uframes)c->frames, cp = (uframes)c->frames;
-    native_on = 0;
-    /* native: hw: in the interface's own format, no plug layer; anything it can't do (the rate, the
-     * format) and it is plughw as always */
-    if (c->native) {
-        char nerr[160] = "";
-        if (test_pcm) snprintf(dev, dn, "%s", c->card + 4);
-        else snprintf(dev, dn, "hw:CARD=%s,DEV=0", c->card);
-        if (open_streams(dev, 1, rate, &pp, &cp, nerr, sizeof nerr) == 0) {
-            native_on = 1;
-            if (cap && pp != cp) { /* hw: gave each way another period: plughw may match them */
-                snprintf(nerr, sizeof nerr, "the periods differ (output %lu, input %lu)", pp, cp);
-                close_streams(), native_on = 0;
-            }
-        }
-        if (!native_on && c->log) c->log("AUDIO", "NATIVE not possible on %s (%s): plughw", dev, nerr);
-        if (!native_on) pp = cp = (uframes)c->frames;
+    /* the least latency first: native (hw:, the interface's own format, no plug layer), then plughw; each
+     * linked (both started at once, on the interface's one clock), then not (some interfaces won't start a
+     * linked pair: the 1010music bluebox's input starts tens of ms after its output). The first that starts
+     * is kept, and what the others said goes to the log */
+    static const struct { int native, link; } ways[] = {{1, 1}, {0, 1}, {0, 0}};
+    char why[400] = "";
+    size_t wl = 0;
+    int ok = 0;
+    for (unsigned k = c->native ? 0 : 1; k < sizeof ways / sizeof ways[0] && !ok; k++) {
+        char e1[200] = "";
+        if (attempt(c, ways[k].native, ways[k].link, rate, e1, sizeof e1) == 0) { ok = 1; break; }
+        if (wl < sizeof why)
+            wl += (size_t)snprintf(why + wl, sizeof why - wl, "%s%s%s: %s", wl ? "; " : "", ways[k].native ? "hw" : "plughw",
+                                   ways[k].link ? "" : " not linked", e1);
     }
-    if (!native_on) {
-        if (test_pcm) snprintf(dev, dn, "%s", c->card + 4);
-        else snprintf(dev, dn, "plughw:CARD=%s,DEV=0", c->card);
-        if (open_streams(dev, 0, rate, &pp, &cp, err, n) < 0) {
-            close_all();
-            return -1;
-        }
-    }
-    if (!cap) cp = pp;
-    if (pp != cp) { snprintf(err, (size_t)n, "the periods differ (output %lu, input %lu)", pp, cp); close_all(); return -1; }
-    frames = (int)pp;
-    if (!out_size) out_size = pp * (uframes)periods;
-    cbuf = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), sizeof(float));
-    pbuf = calloc((size_t)frames * (size_t)c->ch_out, sizeof(float));
-    silence = calloc((size_t)frames * (size_t)c->ch_out, 4); /* (zero in every format; 4 bytes a sample at most) */
-    if (native_on) {
-        craw = calloc((size_t)frames * (size_t)(c->ch_in > 0 ? c->ch_in : 1), 4);
-        praw = calloc((size_t)frames * (size_t)c->ch_out, 4);
-    }
-    if (!cbuf || !pbuf || !silence || (native_on && (!craw || !praw))) { snprintf(err, (size_t)n, "out of memory"); close_all(); return -1; }
-    linked = cap && A.link(cap, play) == 0;
-    atomic_store(&xruns, 0), atomic_store(&done, 0), atomic_store(&out_held, -1), atomic_store(&in_held, -1);
-    if (restart() < 0) { snprintf(err, (size_t)n, "could not start the streams"); close_all(); return -1; }
+    if (!ok) { snprintf(err, (size_t)n, "%s", why); return -1; }
+    if (*why && cfg.log) cfg.log("AUDIO", "DUPLEX: before this way, %s", why);
     atomic_store(&run, 1), atomic_store(&alive, 1);
     if (pthread_create(&thr, NULL, loop, NULL) == 0) thr_on = 1;
     else {
@@ -408,6 +484,7 @@ int dx_start(const DxConfig *c, char *err, int n)
         close_all();
         return -1;
     }
+    const char *dev = devname;
     if (cfg.log)
     {
         if (cap)

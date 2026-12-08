@@ -67,6 +67,7 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
     if (target > AR_FRAMES / 2) target = AR_FRAMES / 2;
     double fill = (double)w - r->pos;
     atomic_store_explicit(&r->fill, fill > 0 ? (unsigned)fill : 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->target, (unsigned)target, memory_order_relaxed);
 
     if (!r->primed) {
         if (fill >= target) {

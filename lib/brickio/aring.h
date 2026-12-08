@@ -40,6 +40,8 @@ typedef struct {
     double ratio;             /* frames read per frame made */
     /* the counters (atomic: read by the main thread) */
     atomic_uint underruns, skips, overflows, clips, fill, margin;
+    atomic_uint target;       /* the level the reader holds the cushion at (frames): the input's steady
+                               * latency, where fill is the level this instant (a saw-tooth with the bursts) */
     atomic_int ppm;           /* the drift being followed, parts per million */
     double calm;              /* seconds since the last underrun (the reader's) */
     atomic_uint slips;        /* exact: whole-frame corrections made */
