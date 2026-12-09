@@ -40,7 +40,8 @@ app builds for MustardOS. It has **not yet run on Brick hardware.**
 
 ## The sticks: dual X/Y
 
-Each algorithm has 8 parameters. **The first four are the PERFORM set** and sit on the sticks:
+**The first four parameters of each algorithm are the PERFORM set.** They are the big knobs on the
+pedal, and they sit on the sticks:
 
 | | X (left / right) | Y (down / up) |
 |---|---|---|
@@ -71,7 +72,6 @@ Everything is on one screen: a board of raw-aluminium boxes with hand-stamped le
 
 Each pedal has:
 - **four big knobs**: the PERFORM set, on the sticks
-- **four small knobs**: the DEEP set
 - a big **ALGORITHM** selector knob, with a punched dot for each position
 - a **LEVEL** knob
 - a **Dymo-tape readout** of what you are turning
@@ -90,9 +90,9 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro.
 |---|---|
 | F1 / F2 | Previous / next pedal (then MASTER), so the shoulder buttons are never needed. In an overlay: switch between SETUP and STICKS |
 | L1 / R1 | The same as F1 / F2 |
-| D-pad ↑↓ | Choose a control on the pedal: ALGORITHM, the 4 knobs, the 4 sliders, LEVEL |
+| D-pad ↑↓ | Choose a control on the pedal: ALGORITHM, the 4 knobs, LEVEL |
 | D-pad ←→ | Turn it (hold to speed up). On ALGORITHM: change the algorithm |
-| A | The pedal's footswitch (bypass). On ALGORITHM: open its DEEP page. On MASTER rows: open SETUP / STICKS, save to the slot |
+| A | Tap: the pedal's footswitch (bypass), as A is let go. Hold (half a second): the pedal's DEEP pop-up. On ALGORITHM a tap opens it too. On MASTER rows: open SETUP / STICKS, save to the slot |
 | B | Sticks: FOCUS ↔ MATRIX (in an overlay: close it) |
 | X | Sticks: SPRING ↔ LATCH |
 | Y | HOLD the sticks |
@@ -233,21 +233,28 @@ converters' era: 70s (narrow band, few bits), 80s, 90s, then NOW (full band).
 | TEMPLE | **DECAY, ROOT, DAMP, DRIFT**, PRE-DELAY, COLOR, DIFFUSION, CHORD | a room tuned to a chord (octaves, fifths, minor 7, major 7, sus, whole tone, pelog, cluster) on a root from C1 to C4: the tail rings in harmony |
 | NEBULA | **DECAY, SIZE, DAMP, SCATTER**, PRE-DELAY, COLOR, DENSITY, OCTAVES | a granular reverb: grains scattered from the last seconds, pitch-smeared, now and then an octave, fed back into the cloud |
 
-## DEEP pages
+## DEEP pop-ups
 
-Every algorithm has a **DEEP page** for the settings you set once rather than play. Choose
-ALGORITHM on a box and press **A** to open it. F1 / F2 step through the four boxes; ←→ changes a setting;
-**A** puts it back to its default. A `*` marks what has been changed. Each page belongs to its algorithm:
+Every algorithm has a **DEEP pop-up** for everything past its four big knobs: the settings you set
+once rather than play. **Hold A** on a pedal to open it (or tap A on ALGORITHM). Its controls sit in two
+columns, side by side; ↑↓ run down the left one and on into the right one. F1 / F2 step through the
+four boxes; ←→ changes a setting; **A** puts it back to its default. A `*` marks what has been changed. Each page belongs to its algorithm:
 switch the algorithm and the page changes with it, and every algorithm keeps its own settings. At
 their defaults the DEEP settings sound exactly as TrimFX did before they existed.
 
-The stick matrix can also aim at a DEEP setting. So can MIDI: hold SELECT on the DEEP page to learn
-one; scene 1's knobs move the DEEP page while it is open; channels 6-9 move TONE, MOD, DELAY and
+The stick matrix can also aim at a DEEP setting. So can MIDI: hold SELECT on the DEEP pop-up to learn
+one; scene 1's knobs move the DEEP pop-up while it is open; channels 6-9 move TONE, MOD, DELAY and
 REVERB's DEEP settings.
 
 **SYNC** locks a rate (or a delay time) to the tempo: FREE, 4 / 2 / 1 bars, or a note value.
 **DUCK** turns the delay's repeats or the reverb's tail down while you play, and lets them bloom
 in the gaps.
+
+The pop-up holds the algorithm's parameters 5-8 (in the tables under [The modules](#the-modules)),
+then the ones below. To keep each pop-up to eight controls, a few are left off it: **DUCK** on GRANULAR,
+TAPE and CLASSIC, and **DUCK** and **WIDTH** on CONCERT, PLATE, CHAMBER 8X8, HALO and SPRING. They stay
+where they are (the default, or a preset's setting), and MIDI and the stick matrix still reach them.
+TRIPLE keeps all eleven of its own.
 
 | TONE | DEEP |
 |---|---|
@@ -296,7 +303,7 @@ in the gaps.
 | TEMPLE | SPREAD (left and right apart in pitch), DUCK, WIDTH |
 | NEBULA | REVERSE, DIFFUSION, DUCK, WIDTH |
 
-![A DEEP page](docs/screen-deep.png)
+![A DEEP pop-up](docs/screen-deep.png)
 
 ## Presets
 

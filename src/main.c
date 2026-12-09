@@ -210,11 +210,11 @@ static SDL_Surface *surf;
 
 /* ================================================================ the UI: one pane, a pedalboard */
 /* Four pedals side by side (TONE, MOD, DELAY, REVERB) and a MASTER strip. Each pedal: an LCD
- * (the algorithm and the control being set), four PERFORM knobs (on the sticks), four DEEP
- * sliders, a LEVEL knob and a footswitch. Below: the selected pedal's two X/Y pads. Rarely used
+ * (the algorithm and the control being set), four PERFORM knobs (on the sticks), a LEVEL knob
+ * and a footswitch. Everything else of the algorithm is on its DEEP pop-up (hold A). Below: the selected pedal's two X/Y pads. Rarely used
  * things (devices, save / load, the stick matrix) are in overlays opened from MASTER. */
 enum { COL_TONE, COL_MOD, COL_DELAY, COL_VERB, COL_MASTER, NCOL };
-enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_D1, R_D2, R_D3, R_D4, R_MIX, NPROW };
+enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_MIX, NPROW };
 enum { MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
 enum { OV_NONE, OV_SETUP, OV_STICKS, OV_DEEP };
 /* the sound devices, buffer and latency test are on brickio's audio pop-up (hold MENU, or A on AUDIO) */
@@ -312,12 +312,38 @@ static int param_used(int m, int k)
     return n && *n;
 }
 
-/* the DEEP page of box m: its algorithm's parameters past the board's eight (named ones only) */
-static int deep_rows(int m, int idx[NPARAM - NBOARD])
+/* what the DEEP pop-up leaves out, to keep it to eight controls: the parameter keeps its stored
+ * value (the default, or a preset's), and MIDI and the stick matrix still reach it */
+static int deep_hidden(int m, int a, int k)
 {
-    int n = 0;
-    for (int k = NBOARD; k < NPARAM; k++)
-        if (param_used(m, k)) idx[n++] = k;
+    /* box, algorithm, the parameters it leaves out ("|" between them) */
+    static const struct { int m; const char *algo, *drop; } D[] = {
+        {M_DELAY, "GRANULAR", "DUCK"}, {M_DELAY, "TAPE", "DUCK"}, {M_VERB, "CLASSIC", "DUCK"},
+        {M_VERB, "CONCERT", "DUCK|WIDTH"}, {M_VERB, "PLATE", "DUCK|WIDTH"}, {M_VERB, "CHAMBER 8X8", "DUCK|WIDTH"},
+        {M_VERB, "HALO", "DUCK|WIDTH"}, {M_VERB, "SPRING", "DUCK|WIDTH"},
+    };
+    const ModInfo *mi = eng_info(m);
+    const char *n = mi->pname[a][k];
+    size_t nl = strlen(n);
+    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) {
+        if (D[i].m != m || strcmp(D[i].algo, mi->algo[a])) continue;
+        for (const char *q = D[i].drop; *q;) {
+            const char *e = strchr(q, '|');
+            size_t l = e ? (size_t)(e - q) : strlen(q);
+            if (l == nl && !strncmp(q, n, l)) return 1;
+            q += l + (e != NULL);
+        }
+    }
+    return 0;
+}
+
+/* the DEEP pop-up of box m: its algorithm's parameters past the four on the board (named ones only) */
+#define NDEEP (NPARAM - 4)
+static int deep_rows(int m, int idx[NDEEP])
+{
+    int n = 0, a = base.m[m].algo;
+    for (int k = 4; k < NPARAM; k++)
+        if (param_used(m, k) && !deep_hidden(m, a, k)) idx[n++] = k;
     return n;
 }
 
@@ -399,7 +425,7 @@ static int rows_now(void)
 {
     if (overlay == OV_SETUP) return NSROW;
     if (overlay == OV_STICKS) return NXROW;
-    if (overlay == OV_DEEP) { int idx[NPARAM - NBOARD], n = deep_rows(col, idx); return n ? n : 1; }
+    if (overlay == OV_DEEP) { int idx[NDEEP], n = deep_rows(col, idx); return n ? n : 1; }
     return col == COL_MASTER ? NMROW : NPROW;
 }
 static int *sel_now(void) { return overlay ? &ov_sel[overlay] : &sel[col]; }
@@ -509,7 +535,7 @@ static void adjust(int dir, int big)
         return;
     }
     if (overlay == OV_DEEP) {
-        int idx[NPARAM - NBOARD], nd = deep_rows(col, idx);
+        int idx[NDEEP], nd = deep_rows(col, idx);
         if (!nd) return;
         int r = ov_sel[OV_DEEP] < nd ? ov_sel[OV_DEEP] : nd - 1;
         ModState *ms = &base.m[col];
@@ -566,6 +592,8 @@ static void adjust(int dir, int big)
     changed();
 }
 
+static void open_deep(void) { overlay = OV_DEEP; ov_sel[OV_DEEP] = 0; ov_scroll[OV_DEEP] = 0; }
+
 static void press_a(void)
 {
     if (overlay == OV_SETUP) {
@@ -603,7 +631,7 @@ static void press_a(void)
     }
     if (overlay == OV_STICKS) { adjust(1, 0); return; }
     if (overlay == OV_DEEP) { /* A: back to the default */
-        int idx[NPARAM - NBOARD], nd = deep_rows(col, idx);
+        int idx[NDEEP], nd = deep_rows(col, idx);
         if (!nd) return;
         int r = ov_sel[OV_DEEP] < nd ? ov_sel[OV_DEEP] : nd - 1;
         ModState *ms = &base.m[col];
@@ -618,8 +646,8 @@ static void press_a(void)
         else if (sel[col] == MR_SLOT) save_slot(preset_slot);
         return;
     }
-    /* on ALGORITHM: the DEEP page */
-    if (sel[col] == R_ALGO) { overlay = OV_DEEP; ov_sel[OV_DEEP] = 0; ov_scroll[OV_DEEP] = 0; return; }
+    /* on ALGORITHM: the DEEP pop-up (as holding A anywhere on the pedal) */
+    if (sel[col] == R_ALGO) { open_deep(); return; }
     /* the footswitch */
     base.m[col].bypass ^= 1;
     toast("%s %s", eng_info(col)->name, base.m[col].bypass ? "BYPASSED" : "ON");
@@ -627,6 +655,10 @@ static void press_a(void)
 }
 
 /* ---------------------------------------------------------------- input */
+/* A on a pedal: a tap is the footswitch (as A is let go), a hold opens the DEEP pop-up */
+#define A_HOLD_MS 500
+static int a_wait;
+static Uint32 a_down_at;
 static int held[BI_COUNT];
 static Uint32 rep_at[BI_COUNT];
 static int rep_n[BI_COUNT];
@@ -794,6 +826,7 @@ static void button(BiButton b, int down)
     }
     if (down && held[BI_MENU]) uap_menu_combo();
     held[b] = down;
+    if (b == BI_A && !down && a_wait) { a_wait = 0; press_a(); return; } /* a tap: the footswitch */
     if (!down) return;
     if (pop_button(b)) return;
     rep_at[b] = SDL_GetTicks() + 350;
@@ -834,7 +867,10 @@ static void button(BiButton b, int down)
         toast("%s: %s", eng_info(m)->name, eng_info(m)->algo[base.m[m].algo]);
         changed();
     } break;
-    case BI_A: press_a(); break;
+    case BI_A:
+        if (!overlay && col < COL_MASTER && sel[col] != R_ALGO) { a_wait = 1; a_down_at = SDL_GetTicks(); }
+        else press_a();
+        break;
     case BI_B:
         if (overlay) overlay = OV_NONE;
         else { stick_matrix ^= 1; toast("STICKS: %s", stick_matrix ? "MATRIX" : "FOCUS"); changed(); }
@@ -1043,7 +1079,7 @@ static int learn_target(MidiMap *m)
 {
     if (learn_custom) { m->act = learn_act; m->mod = learn_mod; m->arg = learn_arg; return 1; }
     if (overlay == OV_DEEP) {
-        int idx[NPARAM - NBOARD], nd = deep_rows(col, idx);
+        int idx[NDEEP], nd = deep_rows(col, idx);
         if (!nd) return 0;
         m->act = MA_PARAM, m->mod = (signed char)col, m->arg = (signed char)idx[ov_sel[OV_DEEP] < nd ? ov_sel[OV_DEEP] : nd - 1];
         return 1;
@@ -1145,6 +1181,7 @@ static void midi_event(const MidiEv *e)
 static void repeats(void)
 {
     Uint32 now = SDL_GetTicks();
+    if (a_wait && held[BI_A] && now - a_down_at > A_HOLD_MS) { a_wait = 0; open_deep(); }
     if (held[BI_SELECT] && !sel_long && now - sel_down_at > 1000) { sel_long = 1; if (overlay != OV_DEEP) overlay = OV_NONE; learn_on(!midi_learn); }
     static const BiButton R[4] = {BI_UP, BI_DOWN, BI_LEFT, BI_RIGHT};
     for (int i = 0; i < 4; i++) {
@@ -1485,14 +1522,6 @@ static const char *axis_of(int m, int k, uint32_t *c)
     return NULL;
 }
 
-/* a short stamped label: up to n letters */
-static void short_name(const char *s, char *o, int n)
-{
-    int i = 0;
-    for (; s[i] && i < n; i++) o[i] = s[i];
-    o[i] = 0;
-}
-
 /* pass 0: the box as it stands (drawn into the cache when something on it changes); pass 1: what
  * moves with the sound (the level bar), every frame */
 static void pedal(int x, int m, int pass)
@@ -1517,30 +1546,20 @@ static void pedal(int x, int m, int pass)
     snprintf(b, sizeof b, "%s", mi->name);
     stamp(x + PED_W - 14 - stamp_w(b, 0, 2), y + 10, b, 0, 2);
 
-    /* the four big knobs (the sticks' four) */
+    /* the four big knobs (the sticks' four); the rest is on the DEEP pop-up (hold A) */
     for (int k = 0; k < 4; k++) {
-        int cx = x + PED_W / 4 + (k & 1) * PED_W / 2 + 1, cy = y + 92 + (k >> 1) * 128;
+        int cx = x + PED_W / 4 + (k & 1) * PED_W / 2 + 1, cy = y + 104 + (k >> 1) * 168;
         int used = param_used(m, k);
         uint32_t axc = ACCENT;
         const char *ax = axis_of(m, k, &axc);
-        knob(cx, cy, 27, ms->p[a][k], live.m[m].p[a][k], axc, used, focused && s == R_K1 + k);
+        knob(cx, cy, 31, ms->p[a][k], live.m[m].p[a][k], axc, used, focused && s == R_K1 + k);
         snprintf(b, sizeof b, "%s", used ? mi->pname[a][k] : "");
         fit(b, PED_W / 2 - 4);
-        stamp_c(cx, cy + 40, b, 0, 1);
+        stamp_c(cx, cy + 46, b, 0, 1);
         if (ax) { /* which stick: a small painted dot and its letters */
-            gfx_disc(cx - 36, cy - 30, 5.f, axc);
-            stamp(cx - 30, cy - 41, ax, 0, 0);
+            gfx_disc(cx - 40, cy - 34, 5.f, axc);
+            stamp(cx - 34, cy - 45, ax, 0, 0);
         }
-    }
-
-    /* the four small knobs */
-    for (int k = 4; k < 8; k++) {
-        int cx = x + 28 + (k - 4) * 48, cy = y + 334, used = param_used(m, k);
-        uint32_t axc = ACCENT;
-        axis_of(m, k, &axc);
-        knob(cx, cy, 15, ms->p[a][k], live.m[m].p[a][k], axc, used, focused && s == R_K1 + k);
-        short_name(used ? mi->pname[a][k] : "", b, 6);
-        stamp_c(cx, cy + ((k & 1) ? 44 : 23), b, 0, 0); /* staggered, so neighbours never touch */
     }
 
     /* the algorithm: a big selector knob, its name stamped under it */
@@ -1565,14 +1584,14 @@ static void pedal(int x, int m, int pass)
     /* the name of the algorithm, then the Dymo readout */
     snprintf(b, sizeof b, "%s", mi->algo[a]);
     stamp_c(x + PED_W / 2, y + 538, b, 0, 2);
-    if (focused && s >= R_K1 && s <= R_D4 && param_used(m, s - R_K1)) {
+    if (focused && s >= R_K1 && s <= R_K4 && param_used(m, s - R_K1)) {
         int k = s - R_K1;
         mi->fmt(a, k, live.m[m].p[a][k], &live, v, sizeof v);
         snprintf(b, sizeof b, "%s %s", mi->pname[a][k], v);
     } else if (focused && s == R_MIX)
         snprintf(b, sizeof b, "LEVEL %.0f%%", live.m[m].mix * 100.f);
     else if (focused && s == R_ALGO)
-        snprintf(b, sizeof b, "%d/%d %s  A:DEEP", a + 1, mi->nalgo, mi->algo[a]);
+        snprintf(b, sizeof b, "%d/%d %s  HOLD A:DEEP", a + 1, mi->nalgo, mi->algo[a]);
     else
         snprintf(b, sizeof b, "%s", mi->blurb[a]);
     dymo(x + PED_W / 2, y + 566, b, focused ? 0x14161a : 0x2a2c31);
@@ -1795,7 +1814,21 @@ static void row_box(int x, int y, int w, int here, const char *label, const char
     text_r(x + w - 10, y + 5, v, here ? C_TEXT : C_DIM, FONT_SMALL);
 }
 
-/* the DEEP page: the box's algorithm's own further parameters, as rows */
+/* a DEEP pop-up cell, half the page wide: the name and the value, the slider under them */
+static void deep_cell(int x, int y, int w, int here, const char *label, const char *val, uint32_t c, const char *axn, uint32_t axc, float bar)
+{
+    gfx_fill(x, y, w, 50, here ? C_PANEL2 : C_PANEL);
+    if (here) gfx_fill(x, y, 4, 50, c);
+    gfx_text(x + 14, y + 6, label, here ? C_TEXT : C_DIM, FONT_SMALL);
+    if (axn) { gfx_fill(x + w - 46, y + 28, 36, 18, gfx_mix(C_PANEL, axc, 0.35f)); text_c(x + w - 28, y + 28, axn, axc, FONT_SMALL); }
+    char v[80];
+    snprintf(v, sizeof v, "%s", val);
+    fit(v, w / 2 - 10);
+    text_r(x + w - 10, y + 6, v, here ? C_TEXT : C_DIM, FONT_SMALL);
+    hslider(x + 14, y + 36, w - (axn ? 74 : 28), bar, bar, c, c, 4);
+}
+
+/* the DEEP pop-up: the box's algorithm's own further parameters, in two columns */
 static void draw_deep(void)
 {
     int x = 92, y = 70, w = 840, h = 620, m = col;
@@ -1817,9 +1850,13 @@ static void draw_deep(void)
     snprintf(t, sizeof t, "%s", mi->blurb[a]);
     fit(t, w - 48);
     gfx_text(x + 24, y + 100, t, C_DIM, FONT_SMALL);
-    int idx[NPARAM - NBOARD], nd = deep_rows(m, idx), ry = y + 140;
+    int idx[NDEEP], nd = deep_rows(m, idx), ry = y + 140;
     if (!nd) gfx_text(x + 24, ry + 10, "NOTHING DEEPER HERE: ALL OF IT IS ON THE BOARD", C_DIM, FONT_SMALL);
     if (ov_sel[OV_DEEP] >= nd) ov_sel[OV_DEEP] = nd ? nd - 1 : 0;
+    /* two columns side by side, the left one filled first (up / down run down it, then on into
+     * the right one) */
+    int per = (nd + 1) / 2, cw = (w - 32 - 12) / 2;
+    if (per < 1) per = 1;
     for (int r = 0; r < nd; r++) {
         int k = idx[r];
         char v[64];
@@ -1835,7 +1872,7 @@ static void draw_deep(void)
         int dflt = fabsf(val - mi->pdef[a][k]) < 0.004f;
         char lab[48];
         snprintf(lab, sizeof lab, "%s%s", mi->pname[a][k], dflt ? "" : " *");
-        row_box(x + 16, ry + r * 44, w - 32, ov_sel[OV_DEEP] == r, lab, v, MODCOL[m], axn, axc, val);
+        deep_cell(x + 16 + (r / per) * (cw + 12), ry + (r % per) * 60, cw, ov_sel[OV_DEEP] == r, lab, v, MODCOL[m], axn, axc, val);
     }
     gfx_text(x + 24, y + h - 58, "* changed from the algorithm's default", C_DIM, FONT_SMALL);
     gfx_text(x + 16, y + h - 30, "F1/F2 box   up/down choose   left/right change   A default   B close", C_DIM, FONT_SMALL);
@@ -2182,7 +2219,7 @@ static void tour(const char *path)
     vu_in[0] = vu_in[1] = 0.3f; vu_out[0] = 0.5f; vu_out[1] = 0.45f;
     for (int m = 0; m < NMOD; m++) vu_mod[m] = 0.2f + 0.1f * m;
     static const struct { int col, sel, ov; const char *tag; } S[] = {
-        {COL_MOD, R_K1, OV_NONE, "board_mod"}, {COL_VERB, R_D2, OV_NONE, "board_verb"}, {COL_MASTER, MR_TEMPO, OV_NONE, "board_master"},
+        {COL_MOD, R_K1, OV_NONE, "board_mod"}, {COL_VERB, R_K2, OV_NONE, "board_verb"}, {COL_MASTER, MR_TEMPO, OV_NONE, "board_master"},
         {COL_MASTER, MR_SETUP, OV_SETUP, "setup"}, {COL_MASTER, MR_STICKS, OV_STICKS, "sticks"},
         {COL_MOD, R_ALGO, OV_DEEP, "deep_mod"}, {COL_VERB, R_ALGO, OV_DEEP, "deep_verb"}, {COL_DELAY, R_ALGO, OV_NONE, "board_algo"},
     };
