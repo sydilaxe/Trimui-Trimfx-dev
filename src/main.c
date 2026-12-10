@@ -34,6 +34,8 @@
 #include "dsp.h"
 #include "engine.h"
 #include "gfx.h"
+#include "mcbeat.h"
+#include "mclockio.h"
 #include "midi.h"
 #include "usbaudio.h"
 #include "uapanel.h"
@@ -133,6 +135,7 @@ static void process_mc(const float *in, int in_ch, float *out, int out_ch, int f
     if (out_ch < 1) return;
     uint64_t t0 = perf_audio_begin(frames);
     if (take(&p)) have_p = 1;
+    p.pos16 = mcb_block(frames, 48000); /* a followed clock's beat at this block (-1: none, LFOs run free) */
     if (!have_input || in_ch < 1) in = NULL, in_ch = 0;
     int want = atomic_load_explicit(&mc_mode, memory_order_relaxed);
     if (cur < 0) cur = want;
@@ -532,18 +535,15 @@ static void midimap_default(void);
 static void midimap_path(char *out, int n);
 
 /* ---------------------------------------------------------------- MIDI clock
- * FOLLOW (the default): an incoming clock sets the tempo. The tempo is taken over the last 4 beats
- * (96 ticks), from the times the reader thread stamped them on arrival, so USB's jitter averages out
- * and the delays don't wobble; it moves only by 0.2 BPM or more. A gap of 0.5 s starts it over.
+ * FOLLOW (the default): an incoming clock sets the tempo, and its beat: brickio's mclock follows it (the tempo
+ * from a line through the last four beats of ticks, stamped as they arrive) against mcbeat, a beat position the
+ * audio thread moves on, so tempo-synced LFOs and the stutter's grid sit on the clock's beat and go back to the
+ * downbeat on its START. Its STOP, or a clock gone quiet, lets them run free again. The tempo moves only when the
+ * clock's really has (mclock's own threshold, and 0.05 BPM here), so the delays don't wobble.
  * SEND: TrimFX's tempo goes out as clock (midi.c's own thread). OFF: neither. Kept in midiclock.txt */
 enum { CLK_FOLLOW, CLK_OFF, CLK_SEND, NCLK };
 static const char *const CLK_N[NCLK] = {"FOLLOW", "OFF", "SEND"};
 static int clock_mode = CLK_FOLLOW;
-#define CK_WIN 97
-static uint64_t ck_t[CK_WIN];
-static int ck_n, ck_w;
-static float ck_bpm; /* what the incoming clock says (0: none lately) */
-static Uint32 ck_seen;
 
 static void clock_path(char *out, int n) { snprintf(out, n, "%s/midiclock.txt", app_dir); }
 static void clock_save(void)
@@ -564,7 +564,38 @@ static void clock_load(void)
             if (strstr(line, CLK_N[k])) clock_mode = k;
     fclose(f);
 }
-static void clock_apply(void) { midi_clock_out(clock_mode == CLK_SEND ? base.bpm : 0.f); }
+static void clock_apply(void)
+{
+    midi_clock_out(clock_mode == CLK_SEND ? base.bpm : 0.f);
+    mclock_set_mode(clock_mode == CLK_FOLLOW ? MCLOCK_FOLLOW : MCLOCK_OFF);
+}
+
+/* the UI loop: the tempo a followed clock set, into the patch; the patch's (a knob, tap, a preset) to mcbeat */
+static void clock_poll(void)
+{
+    static float sent = -1.f;
+    static int was;
+    static Uint32 lat_at;
+    float cb;
+    if (mcb_bpm_from_clock(&cb) && clock_mode == CLK_FOLLOW) {
+        cb = clampf(cb, 40.f, 240.f);
+        if (fabsf(cb - base.bpm) >= 0.05f) base.bpm = cb, changed();
+        sent = base.bpm;
+    }
+    if (base.bpm != sent) mcb_set_bpm(sent = base.bpm);
+    int fol = clock_mode == CLK_FOLLOW && mclock_following();
+    if (fol && !was) perf_log("MIDI", "clock in: following it, %.1f BPM", base.bpm), toast("MIDI CLOCK  %.1f BPM", base.bpm);
+    if (!fol && was && clock_mode == CLK_FOLLOW) perf_log("MIDI", "clock in stopped: the tempo stays at %.1f BPM", base.bpm);
+    was = fol;
+    /* from the beat position to the sound heard: the output's queue */
+    if (SDL_GetTicks() - lat_at > 1000) {
+        lat_at = SDL_GetTicks();
+        UaStatus st;
+        ua_status(&st);
+        float l = (st.out_ms > 0.f ? st.out_ms : st.latency_ms) / 1000.f;
+        if (l > 0.f && l < 0.5f) mclock_set_latency(l), mcb_set_latency(l);
+    }
+}
 
 /* MULTICHANNEL: its own file, beside midiclock.txt, and its rows in the audio pop-up (under TRIMFX): the
  * setting, and under PER EFFECT each module's channels on the interface open now */
@@ -622,31 +653,6 @@ static const UapRow MC_ROWS[1 + NMOD] = {
     {"  REVERB", mc_lane_value, NULL, NULL, (void *)(intptr_t)M_VERB},
 };
 static void mc_rows(void) { uap_set_rows("TRIMFX", MC_ROWS, atomic_load(&mc_mode) == MC_PER_EFFECT ? 1 + NMOD : 1); }
-
-static void clock_tick(uint64_t t)
-{
-    if (ck_n && t - ck_t[(ck_w + CK_WIN - 1) % CK_WIN] > 500000000ull) ck_n = 0; /* a gap: start over */
-    ck_t[ck_w] = t, ck_w = (ck_w + 1) % CK_WIN;
-    if (ck_n < CK_WIN) ck_n++;
-    ck_seen = SDL_GetTicks();
-    if (ck_n < 25) return; /* a beat at least */
-    uint64_t first = ck_t[(ck_w + CK_WIN - ck_n) % CK_WIN], last = ck_t[(ck_w + CK_WIN - 1) % CK_WIN];
-    if (last <= first) return;
-    float bpm = (float)(60e9 * (double)(ck_n - 1) / (24.0 * (double)(last - first)));
-    if (bpm < 40.f || bpm > 240.f) return;
-    int was = ck_bpm > 0.f;
-    ck_bpm = bpm;
-    if (clock_mode != CLK_FOLLOW) return;
-    float r = roundf(bpm * 10.f) / 10.f;
-    if (fabsf(r - base.bpm) >= 0.2f) {
-        base.bpm = r;
-        changed();
-        if (!was) {
-            perf_log("MIDI", "clock in: following it, %.1f BPM", r);
-            toast("MIDI CLOCK  %.1f BPM", r);
-        }
-    }
-}
 
 static void adjust(int dir, int big)
 {
@@ -1282,8 +1288,7 @@ static void learn_now(const MidiMap *t, char *o, int n)
 
 static void midi_event(const MidiEv *e)
 {
-    if (e->type == MIDI_CLOCK) { clock_tick(e->t_ns); return; }
-    if (e->type != MIDI_CC && e->type != MIDI_NOTE) return; /* (start / stop and the rest: not used here) */
+    if (e->type != MIDI_CC && e->type != MIDI_NOTE) return; /* (the clock, start and stop: mclock's, on the reader's thread) */
     int src = e->note, ch = e->ch, num = e->num & 127, val = e->val & 127;
     int rise = val >= 64 && mlast[src][ch][num] < 64;
     mlast[src][ch][num] = (unsigned char)val;
@@ -2062,7 +2067,8 @@ static void draw_overlay(void)
                 break;
             case SR_CLOCK:
                 snprintf(lab, sizeof lab, "MIDI CLOCK");
-                if (clock_mode == CLK_FOLLOW && ck_bpm > 0.f && SDL_GetTicks() - ck_seen < 1000) snprintf(v, sizeof v, "FOLLOW: IN %.1f BPM  < >", ck_bpm);
+                if (clock_mode == CLK_FOLLOW && mclock_following())
+                    snprintf(v, sizeof v, "FOLLOW: IN %.1f BPM%s  < >", base.bpm, mcb_running() ? ", ON ITS BEAT" : "");
                 else if (clock_mode == CLK_FOLLOW) snprintf(v, sizeof v, "FOLLOW: NONE COMING IN  < >");
                 else if (clock_mode == CLK_SEND) snprintf(v, sizeof v, "SEND %.0f BPM  < >", base.bpm);
                 else snprintf(v, sizeof v, "OFF  < >");
@@ -2538,9 +2544,14 @@ int main(int argc, char **argv)
     }
     midi_wake_type = SDL_RegisterEvents(1);
     if (midi_wake_type == (Uint32)-1) midi_wake_type = 0;
+    /* the clock in: mclock on the MIDI reader's thread (each byte stamped as it arrives), following mcbeat */
+    mcb_init(base.bpm, 0.02f);
+    McioConfig mcc = {.host = mcb_host(), .midi = 1};
+    mcio_init(&mcc);
     midi_start(getenv("TFX_MIDI"), midi_wake);
     clock_load();
     clock_apply();
+    if (mcio_start() != 0) perf_log("MIDI", "no clock thread: the clock in follows the tempo only");
     upd_next = SDL_GetTicks() + 5000;
 
     Uint32 last = SDL_GetTicks(), last_frame = 0;
@@ -2581,10 +2592,7 @@ int main(int argc, char **argv)
             static float ck_sent;
             if (clock_mode == CLK_SEND && base.bpm != ck_sent) midi_clock_out(ck_sent = base.bpm);
             if (clock_mode != CLK_SEND) ck_sent = 0.f;
-            if (ck_bpm > 0.f && SDL_GetTicks() - ck_seen > 1000) {
-                ck_bpm = 0.f, ck_n = 0;
-                if (clock_mode == CLK_FOLLOW) perf_log("MIDI", "clock in stopped: the tempo stays at %.1f BPM", base.bpm);
-            }
+            clock_poll();
             static int lt_was;
             float lt_ms = 0.f;
             int lt_now = ua_latency_result(&lt_ms);
@@ -2659,6 +2667,7 @@ int main(int argc, char **argv)
     ua_stop();
     engine_free(eng);
     ringleds_close();
+    mcio_stop();
     midi_close();
     bi_switch_close();
     perf_close();

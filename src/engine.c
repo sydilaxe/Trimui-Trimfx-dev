@@ -109,6 +109,7 @@ const ModInfo *eng_info(int m)
 void patch_default(Patch *p)
 {
     memset(p, 0, sizeof *p);
+    p->pos16 = -1.0;
     for (int m = 0; m < NMOD; m++) {
         const ModInfo *in = eng_info(m);
         for (int a = 0; a < in->nalgo; a++)

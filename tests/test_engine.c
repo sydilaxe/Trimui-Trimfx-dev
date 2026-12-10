@@ -10,6 +10,7 @@
  *   - the cost per second of audio (for the A53, divide the margin by ~6)
  * `test_engine -w dir` also writes a WAV of each algorithm for listening. */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -414,6 +415,87 @@ int main(int argc, char **argv)
         for (int i = 0; i < 2 * SR; i++) finite &= isfinite(lo[0][i]);
         CHECK(finite && rms(lo[0], SR) > 0.005f, "PER EFFECT, then the chain: sounds (rms %.4f)", rms(lo[0], SR));
         for (int m = 0; m < NMOD; m++) free(li[m]), free(lo[m]);
+    }
+
+    /* a followed MIDI clock (Patch.pos16, from brickio's mcbeat): each tempo-synced LFO, and the stutter's grid,
+     * sits on the clock's beat. Two of each, one having run on its own for a while first: given the same
+     * clock positions they agree (and without a clock they don't) */
+    {
+        static const struct { int algo, sync; size_t ph; const char *name; } L[] = {
+            {MO_TRIPLE, 9, offsetof(Modu, rph), "TRIPLE"},   {MO_BARBER, 8, offsetof(Modu, bph), "BARBERPOLE"},
+            {MO_SPIRAL, 8, offsetof(Modu, slfo), "SPIRAL"},  {MO_CHOIR, 8, offsetof(Modu, fph), "CHOIR"},
+            {MO_ORBIT, 8, offsetof(Modu, oph), "ORBIT"},     {MO_LIQUID, 8, offsetof(Modu, vph), "LIQUID"},
+            {MO_TIDE, 8, offsetof(Modu, tph), "TIDE"},       {MO_STRINGS, 8, offsetof(Modu, sscan), "STRINGS"},
+        };
+        enum { B = 256 };
+        static float bl[2][B], br[2][B];
+        const double per_frame = 120.0 / 15.0 / SR; /* 16ths a frame at 120 BPM */
+        int locked = 0, free_differ = 0;
+        for (size_t k = 0; k < sizeof L / sizeof L[0]; k++) {
+            Modu *mm[2] = {malloc(sizeof(Modu)), malloc(sizeof(Modu))};
+            float pp[NPARAM];
+            for (int j = 0; j < NPARAM; j++) pp[j] = modu_info.pdef[L[k].algo][j];
+            pp[L[k].sync] = 0.55f; /* SYNC 1/4: a cycle a beat */
+            if (L[k].algo == MO_TIDE) pp[2] = 0.5f; /* ENV>RATE centred: the playing doesn't move the rate */
+            Patch pt;
+            patch_default(&pt);
+            pt.bpm = 120.f;
+            for (int c = 0; c < 2; c++) modu_init(mm[c]), modu_reset(mm[c], L[k].algo);
+            /* the second has run on its own first */
+            for (int i = 0; i < 31; i++) {
+                for (int j = 0; j < B; j++) bl[1][j] = br[1][j] = 0.1f * noise();
+                modu_process(mm[1], L[k].algo, pp, pp, &pt, bl[1], br[1], B);
+            }
+            float d_free = fabsf(*(float *)((char *)mm[0] + L[k].ph) - *(float *)((char *)mm[1] + L[k].ph));
+            double pos = 0.0;
+            float worst = 0.f;
+            for (int i = 0; i < 40; i++, pos += B * per_frame) {
+                pt.pos16 = pos;
+                for (int j = 0; j < B; j++) bl[0][j] = bl[1][j] = br[0][j] = br[1][j] = 0.1f * noise();
+                for (int c = 0; c < 2; c++) modu_process(mm[c], L[k].algo, pp, pp, &pt, bl[c], br[c], B);
+                float d = fabsf(*(float *)((char *)mm[0] + L[k].ph) - *(float *)((char *)mm[1] + L[k].ph));
+                d = fminf(d, 1.f - d);
+                worst = fmaxf(worst, d);
+            }
+            locked += worst < 1e-3f;
+            free_differ += d_free > 1e-3f;
+            if (worst >= 1e-3f) printf("  %s: %.5f of a cycle apart on the clock\n", L[k].name, worst);
+            for (int c = 0; c < 2; c++) modu_free(mm[c]), free(mm[c]);
+        }
+        int nl = (int)(sizeof L / sizeof L[0]);
+        printf("a followed clock: %d of %d synced MOD LFOs on its beat (%d apart without it)\n", locked, nl, free_differ);
+        CHECK(locked == nl, "every synced LFO on the clock's beat (%d of %d)", locked, nl);
+        CHECK(free_differ == nl, "without a clock they run free (%d of %d apart)", free_differ, nl);
+
+        /* STUTTER's grid: the same, and its boundaries come on the clock's 16ths */
+        Delay *dd[2] = {malloc(sizeof(Delay)), malloc(sizeof(Delay))};
+        float pp[NPARAM];
+        for (int j = 0; j < NPARAM; j++) pp[j] = delay_info.pdef[DL_STUTTER][j];
+        pp[0] = 2.5f / 12.f; /* 1/16 */
+        Patch pt;
+        patch_default(&pt);
+        pt.bpm = 120.f;
+        for (int c = 0; c < 2; c++) delay_init(dd[c]), delay_reset(dd[c], DL_STUTTER);
+        for (int i = 0; i < 17; i++) {
+            for (int j = 0; j < B; j++) bl[1][j] = br[1][j] = 0.1f * noise();
+            delay_process(dd[1], DL_STUTTER, pp, pp, &pt, bl[1], br[1], B);
+        }
+        double pos = 0.0;
+        float worst = 0.f, slice = 0.25f * 60.f / 120.f * SR; /* a 16th, in frames */
+        for (int i = 0; i < 40; i++, pos += B * per_frame) {
+            pt.pos16 = pos;
+            for (int j = 0; j < B; j++) bl[0][j] = bl[1][j] = br[0][j] = br[1][j] = 0.1f * noise();
+            for (int c = 0; c < 2; c++) delay_process(dd[c], DL_STUTTER, pp, pp, &pt, bl[c], br[c], B);
+            /* where the clock is in its 16th now, in frames */
+            double end = pos + B * per_frame, want = (end - floor(end)) * slice;
+            for (int c = 0; c < 2; c++) {
+                float d = fabsf(dd[c]->st_clock - (float)want);
+                worst = fmaxf(worst, fminf(d, slice - d));
+            }
+        }
+        printf("a followed clock: STUTTER's grid within %.2f frames of its 16ths\n", worst);
+        CHECK(worst < 2.f, "STUTTER's grid on the clock's 16ths (%.2f frames off)", worst);
+        for (int c = 0; c < 2; c++) delay_free(dd[c]), free(dd[c]);
     }
 
     printf("\n%d checks, %d failed. Engine cost: %.1f%% of one host core on average, worst %.1f%% (%s)\n", checks,
