@@ -12,6 +12,7 @@
  * Parameters come in as a whole Patch each block (the UI thread publishes
  * one with the sticks' movement already applied); the engine glides them. */
 #pragma once
+#include <math.h>
 #include <stdint.h>
 
 enum { M_TONE, M_MOD, M_DELAY, M_VERB, NMOD };
@@ -35,6 +36,9 @@ typedef struct {
     int order;                    /* 0..NORDER-1: the order of MOD, DELAY, REVERB */
     int route;                    /* ROUTE_SERIES or ROUTE_SEND: what MOD, DELAY and REVERB hear */
     int freeze_dly, freeze_verb;  /* hold the delay's / reverb's contents, input closed */
+    /* not a setting (never saved): where a MIDI clock being followed is at this block's start, in 16th
+     * notes (brickio's mcbeat), or -1 while none leads. Tempo-synced LFOs and repeats then sit on its beat */
+    double pos16;
 } Patch;
 
 /* ROUTE_SERIES: each module hears only the wet of the one before it (TONE's, for the first).
@@ -72,11 +76,27 @@ static inline int pstep(float v, int n)
 
 /* tempo sync for a rate: FREE (the free rate), or one cycle per bar / note value */
 #define NSYNC 10
+static const float SYNC_BEATS[NSYNC] = {0.f, 16.f, 8.f, 4.f, 2.f, 1.f, 0.5f, 0.25f, 2.f / 3.f, 1.f / 3.f}; /* beats a cycle */
 static inline float sync_hz(float raw, float bpm, float free_hz)
 {
-    static const float B[NSYNC] = {0.f, 16.f, 8.f, 4.f, 2.f, 1.f, 0.5f, 0.25f, 2.f / 3.f, 1.f / 3.f}; /* beats a cycle */
     int s = pstep(raw, NSYNC);
-    return s ? (bpm > 1.f ? bpm : 120.f) / 60.f / B[s] : free_hz;
+    return s ? (bpm > 1.f ? bpm : 120.f) / 60.f / SYNC_BEATS[s] : free_hz;
+}
+/* where a tempo-synced cycle is on a followed clock's beat at the block's start: 0..1, 0 on the downbeat
+ * (the clock's START puts it there). -1: FREE, or no clock leads (the LFO runs on from where it was) */
+static inline float sync_phase(float raw, const Patch *pt)
+{
+    int s = pstep(raw, NSYNC);
+    if (!s || pt->pos16 < 0.0) return -1.f;
+    double c = pt->pos16 / (4.0 * SYNC_BEATS[s]);
+    return (float)(c - floor(c));
+}
+/* the same for a cycle of `quarters` quarter notes (a rhythmic delay's step) */
+static inline float clock_phase(double quarters, const Patch *pt)
+{
+    if (pt->pos16 < 0.0 || quarters <= 0.0) return -1.f;
+    double c = pt->pos16 / (4.0 * quarters);
+    return (float)(c - floor(c));
 }
 static inline const char *sync_name(float v)
 {

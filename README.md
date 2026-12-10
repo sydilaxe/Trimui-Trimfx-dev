@@ -136,7 +136,11 @@ the next, B when done. See [docs/midi.md](docs/midi.md).
 
 **MIDI clock** (SETUP > MIDI CLOCK): **FOLLOW** (the default) takes the tempo from a clock coming in (an
 OP-Z, a drum machine, a DAW), averaged over the last four beats so USB's jitter doesn't make the
-synced delays wobble. **SEND** sends TrimFX's tempo out as clock (with start and stop), steady from a
+synced delays wobble, and its beat: once the clock has sent START, every synced LFO (MOD's SYNC on
+TRIPLE, BARBERPOLE, SPIRAL, CHOIR, ORBIT, LIQUID, TIDE with ENV>RATE centred, and STRINGS) and STUTTER's
+grid sit on the clock's beat, back on the downbeat at each START, the way the other apps' sequencers
+follow it. After STOP, or a clock gone quiet, they run free from where they were. DRIFT's voices keep
+their own rates. SETUP shows **FOLLOW: IN 120.0 BPM, ON ITS BEAT** while it does. **SEND** sends TrimFX's tempo out as clock (with start and stop), steady from a
 thread of its own. **OFF** does neither. The choice is kept in `midiclock.txt`.
 
 ![The TRIMFX template](docs/midi-template.svg)

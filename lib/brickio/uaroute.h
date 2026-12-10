@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* The routing page (part of brickio, 0.7.3): on a multichannel interface, what each of the app's lanes hears and
+/* The routing page (part of brickio, 0.7.4): on a multichannel interface, what each of the app's lanes hears and
  * where it goes, the same page in every app. TrimFX's ROUTING page made general.
  *
  * A lane is whatever the app routes: TrimFX's four modules, Hi5's voices, Conduit's tracks, Columbia Street's
