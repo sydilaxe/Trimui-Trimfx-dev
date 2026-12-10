@@ -50,13 +50,13 @@ pedal, and they sit on the sticks:
 
 - **FOCUS** mode (the default) puts the sticks on the selected pedal's four knobs. On MASTER they
   stay on the last pedal.
-- **MATRIX** mode (B) puts each axis on up to **two parameters anywhere in the chain**, each
+- **MATRIX** mode (the **M** toggle on MASTER) puts each axis on up to **two parameters anywhere in the chain**, each
   with its own depth (-100 % to +100 %). For example, LX could open the resonators and darken
   the tone at once, and RY could lengthen the reverb and push its mix. Set this up on the
   STICKS overlay.
 - **SPRING** (the default) gives an offset while you push, and the value springs back when you
-  let go. **LATCH** (X) drags the stored setting itself, which stays where you leave it.
-- **HOLD** (Y) freezes the sticks where they are, so you can let go and keep the sound.
+  let go. **LATCH** (the **L** toggle) drags the stored setting itself, which stays where you leave it.
+- **HOLD** (Y, or the **H** toggle) freezes the sticks where they are, so you can let go and keep the sound.
 
 On screen, the selected pedal's **two X/Y pads** sit under the board: a ring shows the stored
 setting, a dot shows where the sticks have taken it, and a line joins them. Every knob and
@@ -88,15 +88,16 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro.
 
 | Button | Action |
 |---|---|
-| F1 / F2 | Previous / next pedal (then MASTER), so the shoulder buttons are never needed. In an overlay: switch between SETUP and STICKS |
-| L1 / R1 | The same as F1 / F2 |
-| D-pad ↑↓ | Choose a control on the pedal: ALGORITHM, the 4 knobs, LEVEL |
-| D-pad ←→ | Turn it (hold to speed up). On ALGORITHM: change the algorithm |
-| A | Tap: the pedal's footswitch (bypass), as A is let go. Hold (half a second): the pedal's DEEP pop-up. On ALGORITHM a tap opens it too. On MASTER rows: open SETUP / STICKS, save to the slot |
-| B | Sticks: FOCUS ↔ MATRIX (in an overlay: close it) |
-| X | Sticks: SPRING ↔ LATCH |
+| D-pad | **Move only.** Each pedal is two knobs wide and three high (the 4 big knobs, then ALGORITHM and LEVEL), and the rows line up across the board: ←→ walk along a row and on into the next pedal, past REVERB into MASTER (← goes back to the knob you left). ↑↓ move within the pedal, wrapping round; on MASTER they run down the list and on to the M L H toggles |
+| X / B | Turn the chosen control up / down (hold to speed up). On ALGORITHM: the next / previous algorithm. On a toggle: up (1) / down (0) |
+| Hold L2 + X / B | Fine steps |
+| A | The footswitch of the pedal you are on (bypass), at once, from any of its knobs. On MASTER rows: open SETUP / STICKS, save to the slot, flip a toggle |
+| F1 | The pop-up of where you are: the pedal's DEEP page, or SETUP on MASTER. Again: close it |
+| F2 | Jump to MASTER, and back to the knob you were on |
+| L1 / R1 | Previous / next pedal (then MASTER), staying on the same knob. In an overlay: switch between SETUP and STICKS, or the box on DEEP |
+| B (in an overlay) | Close it. In the overlays ↑↓ choose a row and ←→ change it |
 | Y | HOLD the sticks |
-| L2 / R2 | Previous / next algorithm of the selected pedal (or choose ALGORITHM and use ←→) |
+| L2 / R2 | L2 tapped on its own: the previous algorithm of the pedal (as L2 is let go). R2: the next one |
 | L3 / R3 | FREEZE the delay / the reverb |
 | SELECT | Tap tempo (RHYTHM, STUTTER). Hold for a second: MIDI LEARN on / off |
 | START | Save to the current preset slot |
@@ -119,7 +120,7 @@ same lights.
   bypassed (dim red if it is the box on screen) and pulses white when the box is frozen. The two ends
   flash red when the output nears clipping. `TFX_LED_BAR=meter` in `launch.sh` brings back the plain
   output meter.
-- **F1 / F2:** the colours of the boxes they step to.
+- **F1 / F2:** F1 in the colour of the box on screen (bright while its pop-up is open), F2 in the colour of where it jumps to.
 - **Shoulders:** the beat, at the tempo.
 
 ## MIDI control (Korg nanoKONTROL Studio)
@@ -236,8 +237,8 @@ converters' era: 70s (narrow band, few bits), 80s, 90s, then NOW (full band).
 ## DEEP pop-ups
 
 Every algorithm has a **DEEP pop-up** for everything past its four big knobs: the settings you set
-once rather than play. **Hold A** on a pedal to open it (or tap A on ALGORITHM). Its controls sit in two
-columns, side by side; ↑↓ run down the left one and on into the right one. F1 / F2 step through the
+once rather than play. Press **F1** on a pedal to open it (F1 or B closes it). Its controls sit in two
+columns, side by side; ↑↓ run down the left one and on into the right one. L1 / R1 step through the
 four boxes; ←→ changes a setting; **A** puts it back to its default. A `*` marks what has been changed. Each page belongs to its algorithm:
 switch the algorithm and the page changes with it, and every algorithm keeps its own settings. At
 their defaults the DEEP settings sound exactly as TrimFX did before they existed.
@@ -308,7 +309,7 @@ TRIPLE keeps all eleven of its own.
 ## Presets
 
 - **START** saves to the current slot (1-16) as `presets/slotNN.txt`, in plain text.
-- **MASTER > SLOT** (←→) or a MIDI controller's MARKER < > steps through the slots. An empty slot plays one of the 8 factory presets: DREAM SEND,
+- **MASTER > SLOT** (X / B) or a MIDI controller's MARKER < > steps through the slots. An empty slot plays one of the 8 factory presets: DREAM SEND,
   ASCENSION, PS RITUAL, DUST TAPE, BLOOM CATHEDRAL, STATION CHANT, FULL WET CLOUD and MIRROR WORLD.
 - The whole state, including the stick matrix, is kept in `state.txt` and comes back at the next
   start.
