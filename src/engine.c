@@ -597,11 +597,12 @@ static void block_routed(Engine *e, const Patch *p, const EngRoute *rt, const fl
         memcpy(pl, l, sizeof(float) * n), memcpy(pr, r, sizeof(float) * n);
         /* on to the next only if it takes it (else, and after the last, into the main mix) */
         if (rt->dest[m] == EDEST_NEXT && j + 1 < NMOD && rt->from_prev[O[j + 1]]) continue;
-        if (rt->dest[m] == EDEST_OWN && out[m])
+        int own = rt->dest[m] == EDEST_OWN && out[m];
+        if (!own || rt->keep[m]) /* (an output the interface hasn't goes into the main mix too) */
+            for (int i = 0; i < n; i++) xl[i] += l[i], xr[i] += r[i];
+        if (own)
             lane_out(e, &e->ln[m], p, il, ir, l, r, m == M_TONE && !rt->from_prev[m] ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f,
                      out[m], n);
-        else /* (an output the interface hasn't goes into the main mix too) */
-            for (int i = 0; i < n; i++) xl[i] += l[i], xr[i] += r[i];
     }
     e->fresh = 0;
     lane_out(e, &e->ln[NMOD], p, mil, mir, xl, xr, rt->from_prev[M_TONE] ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f, main_out, n);
@@ -645,11 +646,11 @@ void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD]
 
 void eng_route_chain(EngRoute *rt)
 {
-    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 1, rt->dest[m] = EDEST_NEXT, rt->mono_out[m] = 0;
+    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 1, rt->dest[m] = EDEST_NEXT, rt->mono_out[m] = 0, rt->keep[m] = 0;
 }
 void eng_route_split(EngRoute *rt)
 {
-    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 0, rt->dest[m] = EDEST_OWN, rt->mono_out[m] = 0;
+    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 0, rt->dest[m] = EDEST_OWN, rt->mono_out[m] = 0, rt->keep[m] = 0;
 }
 int eng_route_is_chain(const EngRoute *rt)
 {

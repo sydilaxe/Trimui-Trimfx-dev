@@ -123,7 +123,8 @@ void engine_process(Engine *e, const Patch *p, const float *in, float *out, int 
 /* Routing (a multichannel interface): the modules in ORDER (TONE first). Each hears the module before it
  * (from_prev; the first, the main input) or an input of its own (in[m]), and goes on to the next (EDEST_NEXT:
  * only if the next takes it, else into the main mix; the last, into the main mix), into the main mix
- * (EDEST_MAIN) or out on its own (EDEST_OWN: out[m]; NULL, the interface hasn't it: into the main mix).
+ * (EDEST_MAIN) or out on its own (EDEST_OWN: out[m]; NULL, the interface hasn't it: into the main mix; keep: into
+ * the main mix as well).
  * mono_out: its output summed to mono (a mono input feeds both sides: MISO, stereo out, by default).
  * MASTER's IN, OUT, DRY and the safety limiter work on the main lane and on each module's own; a bypassed
  * module passes its input on. ROUTE (SEND) applies to the plain chain only (engine_process). All buffers
@@ -133,6 +134,7 @@ typedef struct {
     int from_prev[NMOD];
     int dest[NMOD];
     int mono_out[NMOD];
+    int keep[NMOD]; /* EDEST_OWN: in the main mix too */
 } EngRoute;
 void eng_route_chain(EngRoute *rt);          /* every module from the one before, on to the next: the chain */
 void eng_route_split(EngRoute *rt);          /* every module from its own input, out on its own: PER EFFECT */

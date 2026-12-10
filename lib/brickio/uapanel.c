@@ -51,10 +51,13 @@ static const UapRow *app_rows;
 static int napp;
 static const char *app_heading = "", *app_name = "";
 static int open_, sel; /* sel: an index into the rows shown */
+static unsigned char unfolded[MAXROWS]; /* by the app's row: a fold row opened */
 
 void uap_set_rows(const char *heading, const UapRow *rows, int n)
 {
+    if (rows != app_rows) memset(unfolded, 0, sizeof unfolded);
     app_heading = heading ? heading : "", app_rows = rows, napp = rows ? n : 0;
+    if (napp > MAXROWS) napp = MAXROWS;
 }
 void uap_set_title(const char *name) { app_name = name ? name : ""; }
 int uap_is_open(void) { return open_; }
@@ -77,8 +80,42 @@ static int rows_now(int *ids)
     ids[n++] = R_MODE;
     ids[n++] = R_DRIVER;
     if (ua_wifi_state() >= 0) ids[n++] = R_WIFI;
-    for (int i = 0; i < napp && n < MAXROWS; i++) ids[n++] = R_APP + i;
+    int hide = 0; /* under a folded fold row */
+    for (int i = 0; i < napp && n < MAXROWS; i++) {
+        unsigned f = app_rows[i].flags;
+        if (f & UAP_ROW_FOLD) hide = !unfolded[i];
+        else if (!(f & UAP_ROW_DETAIL)) hide = 0;
+        else if (hide) continue;
+        ids[n++] = R_APP + i;
+    }
     return n;
+}
+
+/* the detail rows under fold row i */
+static int details(int i)
+{
+    int k = 0;
+    while (i + 1 + k < napp && (app_rows[i + 1 + k].flags & (UAP_ROW_DETAIL | UAP_ROW_FOLD)) == UAP_ROW_DETAIL) k++;
+    return k;
+}
+static int is_fold(int id) { return id >= R_APP && (app_rows[id - R_APP].flags & UAP_ROW_FOLD); }
+static int is_detail(int id) { return id >= R_APP && (app_rows[id - R_APP].flags & UAP_ROW_DETAIL); }
+
+/* ---------------------------------------------------------------- presets */
+void uap_preset_value(char *buf, int n, void *presets)
+{
+    const UapPresets *p = presets;
+    int k = p && p->which ? p->which(p->ud) : -1;
+    snprintf(buf, (size_t)n, "%s", k >= 0 && k < p->n ? p->list[k].name : "CUSTOM");
+}
+void uap_preset_adjust(int dir, void *presets)
+{
+    const UapPresets *p = presets;
+    if (!p || p->n <= 0) return;
+    int k = p->which ? p->which(p->ud) : -1;
+    if (k < 0 || k >= p->n) k = dir > 0 ? 0 : p->n - 1;
+    else k = ((k + (dir > 0 ? 1 : -1)) % p->n + p->n) % p->n;
+    if (p->list[k].apply) p->list[k].apply(p->ud);
 }
 
 static const char *label(int id)
@@ -144,6 +181,11 @@ static void value(int id, char *v, int n)
     default:
         if (id >= R_APP && app_rows[id - R_APP].value) app_rows[id - R_APP].value(v, n, app_rows[id - R_APP].ud);
         else v[0] = 0;
+        if (is_fold(id) && details(id - R_APP)) {
+            size_t l = strlen(v);
+            if (unfolded[id - R_APP]) snprintf(v + l, (size_t)n - l, "  (A: hide)");
+            else snprintf(v + l, (size_t)n - l, "  (A: show %d)", details(id - R_APP));
+        }
     }
 }
 
@@ -166,7 +208,8 @@ static void adjust(int id, int dir)
 
 static void press(int id)
 {
-    if (id == R_LATENCY) ua_latency_test();
+    if (is_fold(id) && details(id - R_APP)) unfolded[id - R_APP] = !unfolded[id - R_APP]; /* the rows under it */
+    else if (id == R_LATENCY) ua_latency_test();
     else if (id == R_BUFFER) ua_keep_buffer();
     else if (id == R_MODE) { if (!ua_tune_forced()) ua_set_tune(!ua_tune_next()); }
     else if (id == R_DRIVER) { if (!ua_driver_forced()) ua_set_driver(!ua_driver_next()); }
@@ -260,7 +303,8 @@ void uap_draw(const UapDraw *d, int x, int y, int w, int h)
         if (i == sel) d->fill(bx + 2, ty - 1, bw - 4, lh, d->sel, d->ud);
         char v[160];
         value(ids[i], v, sizeof v);
-        put(d, tx, ty, label(ids[i]), lc, i == sel ? d->fg : d->dim);
+        int ind = is_detail(ids[i]) ? 2 : 0; /* a detail row, set in under its fold row */
+        put(d, tx + ind * cw, ty, label(ids[i]), lc - ind, i == sel ? d->fg : d->dim);
         put(d, tx + (lc + 1) * cw, ty, v, vc, i == sel ? d->fg : d->dim);
         ty += lh;
     }

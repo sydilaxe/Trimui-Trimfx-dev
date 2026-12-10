@@ -18,7 +18,7 @@
  *   mcio_init(&mc); midi_start(...); mcio_start(); mclock_set_mode(MCLOCK_FOLLOW);
  *   audio:  double pos = mcb_block(frames, 48000);  (16th notes; -1: free)
  *           lfo_phase = mcb_phase(pos, 4.0 * beats_a_cycle);
- * New in brickio 0.7.3 */
+ * New in brickio 0.7.4 */
 #pragma once
 #include <math.h>
 

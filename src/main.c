@@ -39,6 +39,7 @@
 #include "midi.h"
 #include "usbaudio.h"
 #include "uapanel.h"
+#include "uaroute.h"
 #include "net.h"
 #include "update.h"
 #include "perflog.h"
@@ -85,103 +86,37 @@ static int take(Patch *into)
  * usbaudio (shared with the other TrimUI apps); here only what TrimFX makes of the sound. */
 static Engine *eng;
 
-/* ROUTING (MASTER > ROUTE opens its page; kept in routing.txt, for the device, not the preset): what each module
- * hears and where it goes, on a multichannel interface. The modules in ORDER (TONE first). For each:
- *   IN    PREV       the module before it (the first: the main input), as the chain always has
- *         MAIN       the main input: the pair chosen in the audio pop-up (IN CH)
- *         IN 1-2 ..  an input pair, or one input channel (IN 1 .. IN 8)
- *   MONO  (a one-channel input) STEREO: it feeds both sides and the module's stereo comes out (MISO, the default);
- *         MONO: its output summed to mono
- *   OUT   NEXT       on to the next module (the last, or one the next doesn't take: into the main mix)
- *         MAIN       into the main mix: MASTER, out on the pair chosen in the audio pop-up (OUT CH)
- *         OUT 1-2 .. its own output pair, or one output channel, with MASTER's IN, OUT, DRY and limiter of its own
- * A module that's off passes what it hears straight on. An input the interface hasn't is silence; an output it
- * hasn't goes into the main mix. The presets: CHAIN (the default: every module PREV and NEXT, ROUTE's SERIES /
- * SEND), PER EFFECT (module m: in and out on pair m + 1), PARALLEL (every module from the main input, into the
- * main mix). A one-channel input or output sums / feeds both sides */
-enum { RI_PREV, RI_MAIN, RI_PAIR, RI_CH = RI_PAIR + 4, NRI = RI_CH + 8 };
-enum { RO_NEXT, RO_MAIN, RO_PAIR, RO_CH = RO_PAIR + 4, NRO = RO_CH + 8 };
-typedef struct { signed char in[NMOD], out[NMOD], mono[NMOD]; } Routing;
+/* ROUTING (MASTER > ROUTE opens its page: brickio's routing page, lib/brickio/uaroute.h; kept in routing.txt, for
+ * the device, not the preset): what each module hears and where it goes, on a multichannel interface. The modules
+ * in ORDER (TONE first); for each IN (FROM the one before, MAIN IN, a pair, one channel), MONO IN (a one-channel
+ * input: STEREO OUT (MISO, the default) or MONO OUT), OUT (ON TO the next, MAIN OUT, a pair, one channel) and, on an
+ * output of its own, IN MAIN MIX (YES: out on its own and in the main mix too). A module that's off passes what it
+ * hears straight on. An input the interface hasn't is silence; an output it hasn't goes into the main mix. The
+ * presets: CHAIN (the default: every module FROM and ON TO, ROUTE's SERIES / SEND), PER EFFECT (module m: in and
+ * out on pair m + 1), PARALLEL (every module from the main input, into the main mix) */
 enum { RP_CHAIN, RP_PER_EFFECT, RP_PARALLEL, NRP };
-static const char *const RP_N[NRP] = {"CHAIN", "PER EFFECT", "PARALLEL"};
-static Routing routing;                    /* the UI's */
-static Routing rt_pub;                     /* ... as the audio thread takes it (a sequence lock, as the patch) */
-static atomic_uint rt_seq;
+static UarRouting routing;                 /* the UI's */
+static UarBox rt_box;                      /* ... handed to the audio thread */
 static atomic_int mc_in_pair, mc_out_pair; /* the main pairs chosen in the audio pop-up (from ua_status) */
 static int mc_tour_ch = -1;                /* the screenshot tour: an interface's channel count, both ways */
-
-static void route_preset(Routing *r, int k)
+static UarLaneInfo rt_lanes[NMOD];         /* the modules (their names from eng_info, at the start) */
+static const UarPreset RT_PRESETS[NRP] = {{"CHAIN", uar_fill_chain}, {"PER EFFECT", uar_fill_pairs}, {"PARALLEL", uar_fill_parallel}};
+static void rt_order(int *o, void *ud);
+static void rt_channels(UarChannels *c, void *ud);
+static void rt_changed(void *ud);
+static void rt_note(int lane, char *b, int n, void *ud);
+static UarPage rpage = {"ROUTING", "TrimFX", rt_lanes, NMOD, &routing, RT_PRESETS, NRP, rt_order, rt_channels, rt_changed, rt_note,
+                        "A module that's off passes its input on. SERIES/SEND: CHAIN only", NULL, 0, 0};
+static int route_which(void) { return uar_page_which(&rpage); }
+/* the routing, made concrete for the interface now, as the engine takes it */
+static void route_eng(const UarRouting *r, const UarPlan *pl, EngRoute *er)
 {
     for (int m = 0; m < NMOD; m++) {
-        r->mono[m] = 0;
-        if (k == RP_PER_EFFECT) r->in[m] = RI_PAIR + m, r->out[m] = RO_PAIR + m;
-        else if (k == RP_PARALLEL) r->in[m] = RI_MAIN, r->out[m] = RO_MAIN;
-        else r->in[m] = RI_PREV, r->out[m] = RO_NEXT;
+        er->from_prev[m] = r->l[m].in == UAR_IN_PREV;
+        er->dest[m] = r->l[m].out == UAR_OUT_NEXT ? EDEST_NEXT : pl->l[m].own_n ? EDEST_OWN : EDEST_MAIN;
+        er->mono_out[m] = pl->l[m].mono;
+        er->keep[m] = pl->l[m].own_n && pl->l[m].to_mix;
     }
-}
-/* the preset it is, or -1 (custom) */
-static int route_which(const Routing *r)
-{
-    for (int k = 0; k < NRP; k++) {
-        Routing t;
-        route_preset(&t, k);
-        if (!memcmp(&t, r, sizeof t)) return k;
-    }
-    return -1;
-}
-static void route_publish(void)
-{
-    atomic_fetch_add_explicit(&rt_seq, 1, memory_order_acq_rel);
-    memcpy(&rt_pub, &routing, sizeof rt_pub);
-    atomic_fetch_add_explicit(&rt_seq, 1, memory_order_acq_rel);
-}
-static int route_take(Routing *into)
-{
-    unsigned a = atomic_load_explicit(&rt_seq, memory_order_acquire);
-    if (a & 1) return 0;
-    memcpy(into, &rt_pub, sizeof *into);
-    atomic_thread_fence(memory_order_acquire);
-    return atomic_load_explicit(&rt_seq, memory_order_relaxed) == a;
-}
-static void route_eng(const Routing *r, EngRoute *er)
-{
-    for (int m = 0; m < NMOD; m++) {
-        er->from_prev[m] = r->in[m] == RI_PREV;
-        er->dest[m] = r->out[m] == RO_NEXT ? EDEST_NEXT : r->out[m] == RO_MAIN ? EDEST_MAIN : EDEST_OWN;
-        er->mono_out[m] = r->mono[m] && r->in[m] >= RI_CH;
-    }
-}
-
-/* channel c (from 0) of an interleaved block of ch channels, as stereo: a pair, a mono channel to both
- * sides, or nothing (0) */
-static int take_pair(const float *in, int ch, int c, float *st, int frames)
-{
-    if (!in || c >= ch) return 0;
-    if (c + 1 < ch)
-        for (int i = 0; i < frames; i++) st[2 * i] = in[i * ch + c], st[2 * i + 1] = in[i * ch + c + 1];
-    else
-        for (int i = 0; i < frames; i++) st[2 * i] = st[2 * i + 1] = in[i * ch + c];
-    return 1;
-}
-static int take_mono(const float *in, int ch, int c, float *st, int frames)
-{
-    if (!in || c >= ch) return 0;
-    for (int i = 0; i < frames; i++) st[2 * i] = st[2 * i + 1] = in[i * ch + c];
-    return 1;
-}
-/* stereo added onto channel c and the next (or c alone, both sides summed, at the end of an odd count) */
-static void put_pair(float *out, int ch, int c, const float *st, int frames)
-{
-    if (c >= ch) return;
-    if (c + 1 < ch)
-        for (int i = 0; i < frames; i++) out[i * ch + c] += st[2 * i], out[i * ch + c + 1] += st[2 * i + 1];
-    else
-        for (int i = 0; i < frames; i++) out[i * ch + c] += 0.5f * (st[2 * i] + st[2 * i + 1]);
-}
-static void put_mono(float *out, int ch, int c, const float *st, int frames)
-{
-    if (c < ch)
-        for (int i = 0; i < frames; i++) out[i * ch + c] += 0.5f * (st[2 * i] + st[2 * i + 1]);
 }
 
 /* the audio thread: every channel of the interface in (in_ch, 0 with no input) and out (out_ch, zeroed),
@@ -190,9 +125,8 @@ static void process_mc(const float *in, int in_ch, float *out, int out_ch, int f
 {
     (void)ud;
     static Patch p;
-    static int have_p, have_r;
-    static Routing cur, want;
-    static float gain = 1.f;                       /* dips to 0 around a change of routing */
+    static int have_p;
+    static UarFollow fol;                          /* the routing: dips to 0 around a change */
     static float li[NMOD + 1][4096 * 2], lo[NMOD][4096 * 2];
     static float mon[4096 * 2];                    /* what the LEDs' meter and the log see: everything out, summed */
     static int16_t s16[4096 * 2]; /* a 16-bit copy for the LEDs' meter and the log's click check */
@@ -201,47 +135,35 @@ static void process_mc(const float *in, int in_ch, float *out, int out_ch, int f
     uint64_t t0 = perf_audio_begin(frames);
     if (take(&p)) have_p = 1;
     p.pos16 = mcb_block(frames, 48000); /* a followed clock's beat at this block (-1: none, LFOs run free) */
-    if (route_take(&want) && !have_r) cur = want, have_r = 1;
-    if (!have_r) route_preset(&cur, RP_CHAIN), want = cur, have_r = 1;
     if (!have_input || in_ch < 1) in = NULL, in_ch = 0;
-    /* a change of routing: out over 10 ms, changed while silent, back in over 10 ms */
-    float g0 = gain, step = (float)frames / (0.01f * 48000.f);
-    if (memcmp(&want, &cur, sizeof cur)) {
-        gain = fmaxf(0.f, g0 - step);
-        if (g0 <= 0.f) cur = want, gain = 0.f;
-    } else
-        gain = fminf(1.f, g0 + step);
-
-    int ip = 2 * atomic_load_explicit(&mc_in_pair, memory_order_relaxed);
-    int op = 2 * atomic_load_explicit(&mc_out_pair, memory_order_relaxed);
-    if (ip >= in_ch) ip = 0;                /* (brickio keeps the pairs to what the interface has, but a */
-    if (op + 1 >= out_ch) op = 0;           /*  swap can come between its reading and ours) */
-    float *main_in = take_pair(in, in_ch, ip, li[NMOD], frames) ? li[NMOD] : NULL;
-    EngRoute er;
-    route_eng(&cur, &er);
+    float g0, gain;
+    uar_follow(&fol, &rt_box, frames, 48000, &g0, &gain);
+    int O[NMOD] = {M_TONE};
+    eng_order(p.order, O + 1);
+    UarPlan pl;
+    uar_resolve(&pl, &fol.cur, NMOD, O, in_ch, out_ch, atomic_load_explicit(&mc_in_pair, memory_order_relaxed),
+                atomic_load_explicit(&mc_out_pair, memory_order_relaxed));
+    float *main_in = uar_take_main(&pl, in, in_ch, li[NMOD], frames) ? li[NMOD] : NULL;
     memset(mon, 0, sizeof(float) * 2 * (size_t)frames);
     if (!have_p) {
-    } else if (eng_route_is_chain(&er)) { /* the chain, with ROUTE's SERIES / SEND */
+    } else if (uar_is_chain(&fol.cur, NMOD)) { /* the chain, with ROUTE's SERIES / SEND */
         if (!main_in) memset(li[NMOD], 0, sizeof(float) * 2 * (size_t)frames);
         engine_process(eng, &p, li[NMOD], mon, frames);
-        put_pair(out, out_ch, op, mon, frames);
+        uar_put_main(&pl, out, out_ch, mon, frames);
     } else {
+        EngRoute er;
+        route_eng(&fol.cur, &pl, &er);
         const float *lin[NMOD];
         float *lout[NMOD];
         for (int m = 0; m < NMOD; m++) {
-            int ri = cur.in[m], ro = cur.out[m];
-            lin[m] = ri == RI_MAIN ? main_in
-                   : ri >= RI_CH   ? (take_mono(in, in_ch, ri - RI_CH, li[m], frames) ? li[m] : NULL)
-                   : ri >= RI_PAIR ? (take_pair(in, in_ch, 2 * (ri - RI_PAIR), li[m], frames) ? li[m] : NULL)
-                                   : NULL;
-            lout[m] = ro >= RO_CH ? (ro - RO_CH < out_ch ? lo[m] : NULL) : ro >= RO_PAIR ? (2 * (ro - RO_PAIR) < out_ch ? lo[m] : NULL) : NULL;
+            lin[m] = uar_take_lane(&pl, m, in, in_ch, li[m], frames) ? li[m] : NULL;
+            lout[m] = pl.l[m].own_n ? lo[m] : NULL;
         }
         engine_process_routed(eng, &p, &er, main_in, mon, lin, lout, frames);
-        put_pair(out, out_ch, op, mon, frames);
+        uar_put_main(&pl, out, out_ch, mon, frames);
         for (int m = 0; m < NMOD; m++) {
             if (!lout[m]) continue;
-            if (cur.out[m] >= RO_CH) put_mono(out, out_ch, cur.out[m] - RO_CH, lo[m], frames);
-            else put_pair(out, out_ch, 2 * (cur.out[m] - RO_PAIR), lo[m], frames);
+            uar_put_lane(&pl, m, out, out_ch, lo[m], frames);
             for (int i = 0; i < 2 * frames; i++) mon[i] += lo[m][i];
         }
     }
@@ -374,7 +296,6 @@ enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_MIX, NPROW };
 enum { MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
 #define MR_TOGS NMROW /* after the list: the sticks' three toggles, M L H (tog_sel picks one) */
 enum { OV_NONE, OV_SETUP, OV_STICKS, OV_DEEP, OV_ROUTING, NOV };
-#define NRROW (1 + 3 * NMOD) /* the ROUTING page: PRESET, then each module: IN, MONO IN, OUT */
 /* the sound devices, buffer and latency test are on brickio's audio pop-up (hold MENU, or A on AUDIO) */
 enum { SR_AUDIO, SR_SAVE, SR_LOAD, SR_FACTORY, SR_MIDI, SR_MIDIMAP, SR_CLOCK, SR_UPDATE, SR_LOG, SR_INIT, NSROW };
 #define NXROW (3 + NAX * 2 * 2)
@@ -587,7 +508,7 @@ static int rows_now(void)
 {
     if (overlay == OV_SETUP) return NSROW;
     if (overlay == OV_STICKS) return NXROW;
-    if (overlay == OV_ROUTING) return NRROW;
+    if (overlay == OV_ROUTING) return 1; /* (the page keeps its own) */
     if (overlay == OV_DEEP) { int idx[NDEEP], n = deep_rows(col, idx); return n ? n : 1; }
     return col == COL_MASTER ? NMROW + 1 : NPROW;
 }
@@ -724,130 +645,54 @@ static void clock_poll(void)
     }
 }
 
-/* ROUTING: routing.txt beside midiclock.txt ("TONE=in,out,mono" for each; an older multichannel.txt that says
- * per-effect is read as PER EFFECT), and its row in the audio pop-up (under TRIMFX): the preset */
+/* ROUTING: routing.txt beside midiclock.txt (brickio's format, one line a module; an older multichannel.txt that
+ * says per-effect is read as PER EFFECT), and its row in the audio pop-up (under TRIMFX): the preset, A opens the page */
 static void route_path(char *out, int n, const char *name) { snprintf(out, n, "%s/%s", app_dir, name); }
-static void route_save(void)
-{
-    char path[600];
-    route_path(path, sizeof path, "routing.txt");
-    FILE *f = fopen(path, "w");
-    if (!f) return;
-    for (int m = 0; m < NMOD; m++) fprintf(f, "%s=%d,%d,%d\n", eng_info(m)->name, routing.in[m], routing.out[m], routing.mono[m]);
-    fclose(f);
-}
 static void route_load(void)
 {
-    char path[600], line[96];
-    route_preset(&routing, RP_CHAIN);
+    char path[600], line[64];
+    for (int m = 0; m < NMOD; m++) rt_lanes[m] = (UarLaneInfo){eng_info(m)->name, UAR_LANE_INPUT | UAR_LANE_CHAIN};
+    uar_fill_chain(&routing, NMOD);
     route_path(path, sizeof path, "routing.txt");
+    if (uar_load(&rpage, path)) return;
+    route_path(path, sizeof path, "multichannel.txt"); /* (0.3.x's MULTICHANNEL) */
     FILE *f = fopen(path, "r");
-    if (!f) {
-        route_path(path, sizeof path, "multichannel.txt"); /* (0.3.x's MULTICHANNEL) */
-        if ((f = fopen(path, "r"))) {
-            if (fgets(line, sizeof line, f) && strstr(line, "per-effect")) route_preset(&routing, RP_PER_EFFECT);
-            fclose(f);
-        }
-        return;
+    if (f) {
+        if (fgets(line, sizeof line, f) && strstr(line, "per-effect")) uar_fill_pairs(&routing, NMOD);
+        fclose(f);
     }
-    while (fgets(line, sizeof line, f)) {
-        char *eq = strchr(line, '=');
-        int a, b, c;
-        if (!eq || sscanf(eq + 1, "%d,%d,%d", &a, &b, &c) != 3) continue;
-        *eq = 0;
-        for (int m = 0; m < NMOD; m++)
-            if (!strcmp(line, eng_info(m)->name) && a >= 0 && a < NRI && b >= 0 && b < NRO)
-                routing.in[m] = (signed char)a, routing.out[m] = (signed char)b, routing.mono[m] = (signed char)(c != 0);
-    }
-    fclose(f);
 }
-static void route_name(char *b, int n)
-{
-    int k = route_which(&routing);
-    snprintf(b, n, "%s", k >= 0 ? RP_N[k] : "CUSTOM");
-}
-static void route_changed(void)
-{
-    char nm[24];
-    route_publish();
-    route_save();
-    route_name(nm, sizeof nm);
-    perf_log("AUDIO", "routing: %s", nm);
-}
-static void mc_value(char *b, int n, void *ud)
+static void rt_changed(void *ud)
 {
     (void)ud;
-    route_name(b, n);
-    snprintf(b + strlen(b), (size_t)n - strlen(b), "  (MASTER > ROUTE)");
+    char path[600];
+    uar_box_publish(&rt_box, &routing);
+    route_path(path, sizeof path, "routing.txt");
+    uar_save(&rpage, path);
+    perf_log("AUDIO", "routing: %s", uar_page_preset_name(&rpage));
 }
-static void mc_adjust(int dir, void *ud)
+static void rt_order(int *o, void *ud) { (void)ud, o[0] = M_TONE, eng_order(base.order, o + 1); }
+static void rt_channels(UarChannels *c, void *ud)
 {
     (void)ud;
-    int k = route_which(&routing);
-    route_preset(&routing, k < 0 ? (dir > 0 ? 0 : NRP - 1) : (k + dir + NRP) % NRP);
-    route_changed();
-}
-static void mc_press(void *ud) { mc_adjust(1, ud); }
-static const UapRow MC_ROWS[1] = {{"ROUTING", mc_value, mc_adjust, mc_press, NULL}};
-static void mc_rows(void) { uap_set_rows("TRIMFX", MC_ROWS, 1); }
-
-/* the ROUTING page: PRESET, then each module in signal order: IN, MONO IN, OUT */
-
-static void route_order(int O[NMOD]) { O[0] = M_TONE, eng_order(base.order, O + 1); }
-static void route_channels(int *ich, int *och)
-{
     UaStatus st;
     ua_status(&st);
-    *ich = st.in_name[0] ? st.in_ch : 0, *och = st.out_name[0] ? st.out_ch : 0;
-    if (mc_tour_ch >= 0) *ich = *och = mc_tour_ch;
+    c->in_ch = st.in_name[0] ? st.in_ch : 0, c->out_ch = st.out_name[0] ? st.out_ch : 0;
+    if (mc_tour_ch >= 0) c->in_ch = c->out_ch = mc_tour_ch;
+    c->in_pair = atomic_load(&mc_in_pair), c->out_pair = atomic_load(&mc_out_pair);
 }
-/* row r's label and value (and its module, -1 for PRESET) */
-static int route_row(int r, char *lab, int nl, char *v, int nv)
+static void rt_note(int lane, char *b, int n, void *ud) { (void)ud, snprintf(b, n, "%s", base.m[lane].bypass ? "(OFF)" : ""); }
+static void mc_press(void *ud)
 {
-    if (r == 0) {
-        snprintf(lab, nl, "PRESET");
-        route_name(v, nv);
-        return -1;
-    }
-    int O[NMOD], ich, och;
-    route_order(O);
-    route_channels(&ich, &och);
-    int pos = (r - 1) / 3, f = (r - 1) % 3, m = O[pos];
-    const char *nm = eng_info(m)->name;
-    int ri = routing.in[m], ro = routing.out[m];
-    if (f == 0) {
-        snprintf(lab, nl, "%s%s", nm, base.m[m].bypass ? " (OFF)" : "");
-        if (ri == RI_PREV) snprintf(v, nv, pos ? "FROM %s" : "MAIN IN", eng_info(O[pos ? pos - 1 : 0])->name);
-        else if (ri == RI_MAIN) snprintf(v, nv, "MAIN IN");
-        else if (ri >= RI_CH) snprintf(v, nv, "IN %d (MONO)%s", ri - RI_CH + 1, ri - RI_CH < ich ? "" : "  NOT ON THIS INTERFACE");
-        else snprintf(v, nv, "IN %d-%d%s", 2 * (ri - RI_PAIR) + 1, 2 * (ri - RI_PAIR) + 2, 2 * (ri - RI_PAIR) < ich ? "" : "  NOT ON THIS INTERFACE");
-    } else if (f == 1) {
-        snprintf(lab, nl, "  MONO IN");
-        if (ri >= RI_CH) snprintf(v, nv, routing.mono[m] ? "MONO OUT" : "STEREO OUT (MISO)");
-        else snprintf(v, nv, "-  (FOR A ONE-CHANNEL INPUT)");
-    } else {
-        snprintf(lab, nl, "  OUT");
-        int last = pos == NMOD - 1;
-        if (ro == RO_NEXT && !last && routing.in[O[pos + 1]] == RI_PREV) snprintf(v, nv, "ON TO %s", eng_info(O[pos + 1])->name);
-        else if (ro == RO_NEXT && !last) snprintf(v, nv, "MAIN OUT  (%s HAS ITS OWN IN)", eng_info(O[pos + 1])->name);
-        else if (ro == RO_NEXT || ro == RO_MAIN) snprintf(v, nv, "MAIN OUT");
-        else if (ro >= RO_CH) snprintf(v, nv, "OUT %d (MONO)%s", ro - RO_CH + 1, ro - RO_CH < och ? "" : "  NOT HERE: INTO MAIN");
-        else snprintf(v, nv, "OUT %d-%d%s", 2 * (ro - RO_PAIR) + 1, 2 * (ro - RO_PAIR) + 2, 2 * (ro - RO_PAIR) < och ? "" : "  NOT HERE: INTO MAIN");
-    }
-    return m;
+    uar_row_press(ud);
+    overlay = OV_ROUTING;
 }
-static void route_adjust(int r, int dir)
+static const UapRow MC_ROWS[1] = {{"ROUTING", uar_row_value, uar_row_adjust, mc_press, &rpage}};
+static void mc_rows(void) { uap_set_rows("TRIMFX", MC_ROWS, 1); }
+static void route_open(void)
 {
-    if (r == 0) { mc_adjust(dir, NULL); return; }
-    int O[NMOD];
-    route_order(O);
-    int m = O[(r - 1) / 3], f = (r - 1) % 3;
-    if (f == 0) routing.in[m] = (signed char)((routing.in[m] + dir + NRI) % NRI);
-    else if (f == 1) {
-        if (routing.in[m] < RI_CH) return;
-        routing.mono[m] ^= 1;
-    } else routing.out[m] = (signed char)((routing.out[m] + dir + NRO) % NRO);
-    route_changed();
+    uar_page_open(&rpage, 1);
+    overlay = OV_ROUTING;
 }
 
 static void adjust(int dir, int big)
@@ -882,7 +727,7 @@ static void adjust(int dir, int big)
         changed();
         return;
     }
-    if (overlay == OV_ROUTING) { route_adjust(ov_sel[OV_ROUTING], dir); return; }
+    if (overlay == OV_ROUTING) { uar_page_button(&rpage, dir > 0 ? UAP_RIGHT : UAP_LEFT); return; }
     if (overlay == OV_STICKS) {
         int r = ov_sel[OV_STICKS];
         if (r == 0) stick_matrix ^= 1;
@@ -970,7 +815,8 @@ static void press_a(void)
         }
         return;
     }
-    if (overlay == OV_STICKS || overlay == OV_ROUTING) { adjust(1, 0); return; }
+    if (overlay == OV_ROUTING) { uar_page_button(&rpage, UAP_A); return; }
+    if (overlay == OV_STICKS) { adjust(1, 0); return; }
     if (overlay == OV_DEEP) { /* A: back to the default */
         int idx[NDEEP], nd = deep_rows(col, idx);
         if (!nd) return;
@@ -984,7 +830,7 @@ static void press_a(void)
     if (col == COL_MASTER) {
         if (sel[col] == MR_SETUP) overlay = OV_SETUP;
         else if (sel[col] == MR_STICKS) overlay = OV_STICKS;
-        else if (sel[col] == MR_ROUTE) overlay = OV_ROUTING;
+        else if (sel[col] == MR_ROUTE) route_open();
         else if (sel[col] == MR_SLOT) save_slot(preset_slot);
         else if (sel[col] == MR_TOGS) stick_toggle(tog_sel, -1);
         return;
@@ -1133,6 +979,7 @@ static void update_button(BiButton b)
 
 static void move_row(int dir)
 {
+    if (overlay == OV_ROUTING) { uar_page_button(&rpage, dir < 0 ? UAP_UP : UAP_DOWN); return; }
     int *s = sel_now(), n = rows_now();
     *s = (*s + dir + n) % n;
 }
@@ -1897,7 +1744,7 @@ static void pedal(int x, int m, int pass)
     int a = ms->algo, on = !ms->bypass, focused = col == m && !overlay, s = sel[m];
     int y = PED_Y;
     if (pass) {
-        if (route_which(&routing) != RP_CHAIN) {
+        if (route_which() != RP_CHAIN) {
             /* routed: the module's input and output, under the name (as MASTER's IN / OUT), green / amber / red */
                 for (int k = 0; k < 2; k++) {
                     float lv = k ? vu_lane_out[m] : vu_lane_in[m], db = lin2db(lv + 1e-9f);
@@ -2038,8 +1885,8 @@ static void master_strip(int x, int w, int pass)
         case MR_ORDER: snprintf(lab, sizeof lab, "ORDER"); snprintf(v, sizeof v, "%d", base.order + 1); break;
         case MR_ROUTE:
             snprintf(lab, sizeof lab, "ROUTE");
-            if (route_which(&routing) == RP_CHAIN) snprintf(v, sizeof v, "%s >", eng_route_name(base.route));
-            else { char nm[24]; route_name(nm, sizeof nm); snprintf(v, sizeof v, "%s >", nm); }
+            if (route_which() == RP_CHAIN) snprintf(v, sizeof v, "%s >", eng_route_name(base.route));
+            else snprintf(v, sizeof v, "%s >", uar_page_preset_name(&rpage));
             break;
         case MR_SLOT: snprintf(lab, sizeof lab, "PRESET"); snprintf(v, sizeof v, "%d", preset_slot + 1); break;
         case MR_SETUP: snprintf(lab, sizeof lab, "SETUP"); snprintf(v, sizeof v, ">"); break;
@@ -2264,30 +2111,16 @@ static void draw_deep(void)
     gfx_text(x + 16, y + h - 30, "L1/R1 box   up/down choose   left/right change   A default   B/F1 close", C_DIM, FONT_SMALL);
 }
 
-/* ROUTING: each module in signal order, what it hears and where it goes */
+/* ROUTING: brickio's routing page, in the pop-up's colours */
+static void pop_fill(int x, int y, int w, int h, unsigned rgb, void *ud);
+static void pop_text(int x, int y, const char *s, unsigned rgb, void *ud);
 static void draw_routing(void)
 {
-    int x = 92, y = 40, w = 840, h = 680;
+    static const UapDraw pd = {pop_fill, pop_text, 0, 0, 0, C_BG, C_LINE, C_ACC, C_TEXT, C_DIM, C_PANEL2, C_GOOD, C_BAD, NULL};
+    UapDraw d = pd;
+    d.cw = gfx_text_w("M", FONT_SMALL), d.lh = gfx_font_h(FONT_SMALL) + 6;
     gfx_fill_a(0, 0, W, H, 0x000000, 150);
-    gfx_fill(x, y, w, h, C_BG);
-    gfx_rect(x, y, w, h, 2, C_ACC);
-    text_c(x + w / 2, y + 10, "ROUTING", C_TEXT, FONT_LARGE);
-    gfx_fill(x + w / 2 - 120, y + 50, 240, 3, C_ACC);
-    int ry = y + 72;
-    for (int r = 0; r < NRROW; r++) {
-        char lab[48], v[96];
-        int m = route_row(r, lab, sizeof lab, v, sizeof v);
-        row_box(x + 16, ry + r * 38 + (r ? 8 : 0), w - 32, ov_sel[OV_ROUTING] == r, lab, v, m < 0 ? C_ACC : MODCOL[m], NULL, 0, -1.f);
-    }
-    int ich, och;
-    route_channels(&ich, &och);
-    char l1[160];
-    snprintf(l1, sizeof l1, "INTERFACE %d IN, %d OUT   MAIN: IN %d-%d, OUT %d-%d (hold MENU: IN CH, OUT CH)", ich, och,
-             2 * atomic_load(&mc_in_pair) + 1, 2 * atomic_load(&mc_in_pair) + 2, 2 * atomic_load(&mc_out_pair) + 1, 2 * atomic_load(&mc_out_pair) + 2);
-    fit(l1, w - 48);
-    gfx_text(x + 24, y + h - 86, l1, C_DIM, FONT_SMALL);
-    gfx_text(x + 24, y + h - 58, "A module that's off passes what it hears on. SERIES / SEND: the CHAIN preset only.", C_DIM, FONT_SMALL);
-    gfx_text(x + 16, y + h - 30, "up/down choose   left/right change   A next   B close   hold MENU: audio", C_DIM, FONT_SMALL);
+    uar_page_draw(&rpage, &d, 92, 40, 840, 680);
 }
 
 static void draw_overlay(void)
@@ -2409,7 +2242,7 @@ static uint64_t box_hash(int k, int m)
             for (int t = 0; t < 2; t++) h = hmix(h, matrix[ax][t].mod * 64 + matrix[ax][t].param), h = hmix(h, q(matrix[ax][t].depth));
     } else {
         h = hmix(h, sel[COL_MASTER]), h = hmix(h, q(base.in_db)), h = hmix(h, q(base.out_db)), h = hmix(h, q(base.dry)), h = hmix(h, q(base.bpm));
-        h = hmix(h, base.order), h = hmix(h, base.route), h = hmix(h, route_which(&routing)), h = hmix(h, preset_slot), h = hmix(h, stick_latch), h = hmix(h, hold_on), h = hmix(h, base.m[focus_mod].algo);
+        h = hmix(h, base.order), h = hmix(h, base.route), h = hmix(h, route_which()), h = hmix(h, preset_slot), h = hmix(h, stick_latch), h = hmix(h, hold_on), h = hmix(h, base.m[focus_mod].algo);
         for (const char *c = patch_name; *c; c++) h = hmix(h, *c);
     }
     return h | 1; /* never 0: 0 is "not drawn yet" */
@@ -2650,7 +2483,7 @@ static void tour(const char *path)
     }
     overlay = OV_NONE;
     /* ROUTING on a 6-channel interface: PER EFFECT (each pedal metering), then a custom routing on its page */
-    route_preset(&routing, RP_PER_EFFECT);
+    uar_fill_pairs(&routing, NMOD);
     mc_tour_ch = 6;
     for (int m = 0; m < NMOD; m++) vu_lane_in[m] = 0.08f + 0.15f * m, vu_lane_out[m] = 0.12f + 0.25f * m;
     set_col(COL_DELAY);
@@ -2662,18 +2495,18 @@ static void tour(const char *path)
     draw();
     shot(path, "audio_routing");
     uap_open(0);
-    routing.in[M_TONE] = RI_CH + 0, routing.out[M_TONE] = RO_NEXT;          /* a mono guitar on IN 1 into TONE, on to MOD */
-    routing.in[M_MOD] = RI_PREV, routing.out[M_MOD] = RO_MAIN;
-    routing.in[M_DELAY] = RI_PAIR + 1, routing.out[M_DELAY] = RO_PAIR + 1;  /* a synth on 3-4 into DELAY, out 3-4 */
-    routing.in[M_VERB] = RI_CH + 5, routing.out[M_VERB] = RO_MAIN, routing.mono[M_VERB] = 0; /* IN 6 into REVERB, stereo */
+    routing.l[M_TONE] = (UarLane){UAR_IN_CH + 0, UAR_OUT_NEXT, 0, 0};            /* a mono guitar on IN 1 into TONE, on to MOD */
+    routing.l[M_MOD] = (UarLane){UAR_IN_PREV, UAR_OUT_MAIN, 0, 0};
+    routing.l[M_DELAY] = (UarLane){UAR_IN_PAIR + 1, UAR_OUT_PAIR + 1, 0, 1};     /* a synth on 3-4 into DELAY, out 3-4, and in the mix */
+    routing.l[M_VERB] = (UarLane){UAR_IN_CH + 5, UAR_OUT_MAIN, 0, 0};            /* IN 6 into REVERB, stereo */
     set_col(COL_MASTER);
     sel[col] = MR_ROUTE;
-    overlay = OV_ROUTING;
-    ov_sel[OV_ROUTING] = 2;
+    route_open();
+    rpage.sel = 2;
     draw();
     shot(path, "routing");
     overlay = OV_NONE;
-    route_preset(&routing, RP_CHAIN);
+    uar_fill_chain(&routing, NMOD);
     mc_tour_ch = -1;
     midimap_default();
     set_col(COL_MOD);
@@ -2760,6 +2593,20 @@ static int nav_test(void)
     nav_tap(BI_LEFT); nav_tap(BI_LEFT); nav_check("<- <- from L: back to REVERB", col == COL_VERB);
     nav_tap(BI_Y); nav_check("Y: HOLD", hold_on == 1);
     nav_tap(BI_Y);
+    /* the ROUTING page (brickio's): A on MASTER > ROUTE opens it; up / down, right change it; B closes it */
+    overlay = OV_NONE;
+    uar_fill_chain(&routing, NMOD);
+    set_col(COL_MASTER);
+    sel[col] = MR_ROUTE;
+    nav_tap(BI_A);
+    nav_check("A on ROUTE: the ROUTING page", overlay == OV_ROUTING && uar_page_is_open(&rpage));
+    nav_tap(BI_RIGHT);
+    nav_check("right on PRESET: PER EFFECT", route_which() == RP_PER_EFFECT);
+    nav_tap(BI_DOWN); nav_tap(BI_RIGHT);
+    nav_check("down, right: TONE's IN on", routing.l[M_TONE].in == UAR_IN_PAIR + 1);
+    nav_tap(BI_B);
+    nav_check("B closes it", overlay == OV_NONE);
+    uar_fill_chain(&routing, NMOD);
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
     return nav_fails ? 1 : 0;
 }
@@ -2789,7 +2636,7 @@ int main(int argc, char **argv)
         ua_settings(pin_cfg);
         uap_set_title("TrimFX");
         route_load();
-        route_publish();
+        uar_box_publish(&rt_box, &routing);
         mc_rows();
     }
     ua_pin("TFX"); /* before any thread starts (the engine's helper, SDL's, MIDI's): they keep off the audio cores */
@@ -2866,11 +2713,7 @@ int main(int argc, char **argv)
         UaStatus st;
         ua_status(&st);
         atomic_store(&mc_in_pair, st.in_pair), atomic_store(&mc_out_pair, st.out_pair);
-        {
-            char nm[24];
-            route_name(nm, sizeof nm);
-            perf_log("AUDIO", "routing: %s", nm);
-        }
+        perf_log("AUDIO", "routing: %s", uar_page_preset_name(&rpage));
     }
     midi_wake_type = SDL_RegisterEvents(1);
     if (midi_wake_type == (Uint32)-1) midi_wake_type = 0;

@@ -246,6 +246,21 @@ static inline int uad_key(int card, char *key, size_t n)
     return *key != 0;
 }
 
+/* a buffer the apps take: a power of two from 32 to 4096, or (0.7.2) whole USB packets at 48 kHz, 1.5 times one
+ * (48, 96, 192 ... 3072). Here so that the Probe writes only what the apps will read (0.7.3) */
+static inline int uad_valid_buffer(int b)
+{
+    int p2 = b > 0 && !(b & (b - 1)), q = b / 3;
+    return b >= 32 && b <= 4096 && (p2 || (b % 3 == 0 && b >= 48 && !(q & (q - 1))));
+}
+/* the least buffer the apps take at f frames or more (4096 at most): 45 (a packet at 44.1 kHz) -> 48, 90 -> 96 */
+static inline int uad_buffer_at_least(int f)
+{
+    for (int b = 32; b <= 4096; b++)
+        if (b >= f && uad_valid_buffer(b)) return b;
+    return 4096;
+}
+
 /* 1 if one of card's streams has packets more often than every millisecond (a high-speed interface's 125 us: the
  * kernel's stream files say "Data packet interval: 125 us"), 0 if not or not said. New in 0.7.2 */
 static inline int uad_packets_under_ms(int card)

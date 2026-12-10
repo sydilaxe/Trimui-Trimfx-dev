@@ -532,6 +532,19 @@ int main(int argc, char **argv)
         }
         CHECK(wm < 2e-3f, "routed: the main out is TONE > MOD plus REVERB in mono (off by %.5f)", wm);
         CHECK(wd < 1e-3f, "routed: DELAY's own out is its own input (off by %.5f)", wd);
+        /* keep: DELAY out on its own and in the main mix too */
+        rt.keep[M_DELAY] = 1;
+        engine_reset(e);
+        engine_process_routed(e, &p, &rt, A, mo, ins, outs, SR);
+        wm = wd = 0.f;
+        for (int i = lat + 64; i < SR; i++) {
+            float cm = 0.5f * (C[2 * i] + C[2 * i + 1]);
+            wm = fmaxf(wm, fmaxf(fabsf(mo[2 * i] - A[2 * (i - lat)] - cm - B[2 * i]), fabsf(mo[2 * i + 1] - A[2 * (i - lat) + 1] - cm - B[2 * i + 1])));
+            wd = fmaxf(wd, fmaxf(fabsf(dout[2 * i] - B[2 * i]), fabsf(dout[2 * i + 1] - B[2 * i + 1])));
+        }
+        CHECK(wm < 2e-3f, "routed, keep: DELAY in the main mix too (off by %.5f)", wm);
+        CHECK(wd < 1e-3f, "routed, keep: and still on its own out (off by %.5f)", wd);
+        rt.keep[M_DELAY] = 0;
         /* MOD takes an input of its own: TONE, set to go on to it, goes into the main mix instead */
         rt.from_prev[M_MOD] = 0;
         const float *ins2[NMOD] = {NULL, NULL, NULL, NULL};

@@ -21,7 +21,7 @@ DSP      := src/engine.c src/tone.c src/modu.c src/delay.c src/verb.c src/bloom.
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
             lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c \
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
-            lib/brickio/linkpos.c lib/brickio/link.c
+            lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c
 SRC      := src/main.c $(DSP) src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
