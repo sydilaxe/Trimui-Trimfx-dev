@@ -13,7 +13,9 @@
  *                       the next start
  *   DRIVER              the newer USB audio driver or the kernel's own (kdrv.h), from the next start
  *   WI-FI               on / off, where the audio mode may turn it off (not an app that keeps it)
- *   the app's own rows  under its own heading (RadioScan: its live input's hum filter, gate ...)
+ *   the app's own rows  under its own heading (RadioScan: its live input's hum filter, gate ...); a fold row
+ *                       (a one-press preset such as MULTICHANNEL: OFF / STEMS / MIX ONLY) hides the detail rows
+ *                       under it until A opens them (0.7.3)
  * and below them what runs: the path, the hardware's format and period, the latency (estimated or measured),
  * dropouts, underruns, real-time priority.
  *
@@ -43,8 +45,36 @@ typedef struct {
     void (*adjust)(int dir, void *ud); /* left / right (A, when there's no press) */
     void (*press)(void *ud);           /* A, or NULL */
     void *ud;
+    unsigned flags;                    /* UAP_ROW_*, 0 for a plain row (left out of an initialiser: 0) */
 } UapRow;
-/* the app's rows (kept by pointer: static storage), under heading; n 0: none */
+/* Folding, to keep the pop-up short (0.7.3). A UAP_ROW_FOLD row heads the UAP_ROW_DETAIL rows right after it:
+ * they're hidden until A on the fold row opens them, and A again folds them away. Its left / right are still the
+ * app's (a preset, below), its press isn't used, and its value gets "(A: show 6)" or "(A: hide)" after it. A
+ * detail row with no fold row above it is always shown. Folded, each time the rows are set (a new pointer) */
+#define UAP_ROW_FOLD 1u
+#define UAP_ROW_DETAIL 2u
+
+/* A one-press preset for a fold row: left / right step through the presets, each applied at once (apply sets the
+ * app's detail rows); which says which preset the detail rows match now, -1 for none (shown as CUSTOM, and the
+ * next step goes to the first preset, or the last going left). Pass the UapPresets as the row's ud:
+ *   static const UapPreset mc_list[] = {{"OFF", mc_off}, {"STEMS", mc_stems}, {"MIX ONLY", mc_mix}};
+ *   static const UapPresets mc = {mc_list, 3, mc_which, NULL};
+ *   {"MULTICHANNEL", uap_preset_value, uap_preset_adjust, NULL, (void *)&mc, UAP_ROW_FOLD}, then the detail rows
+ * An app that adds to the value (an interface without the channels) calls uap_preset_value from its own. */
+typedef struct {
+    const char *name;
+    void (*apply)(void *ud);
+} UapPreset;
+typedef struct {
+    const UapPreset *list;
+    int n;
+    int (*which)(void *ud); /* the preset matched now, or -1 */
+    void *ud;               /* passed to apply and which */
+} UapPresets;
+void uap_preset_value(char *buf, int n, void *presets); /* the preset's name, or CUSTOM */
+void uap_preset_adjust(int dir, void *presets);         /* the next (dir > 0) or previous preset, applied */
+/* the app's rows (kept by pointer: static storage), under heading; n 0: none. The same pointer again keeps
+ * which folds are open */
 void uap_set_rows(const char *heading, const UapRow *rows, int n);
 /* the app's name, in the title ("AUDIO  -  Columbia Street") */
 void uap_set_title(const char *app_name);

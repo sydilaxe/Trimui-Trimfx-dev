@@ -399,8 +399,8 @@ Y / X) change it, A runs it, B or MENU closes it:
 - **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from the
   next start.
 - **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
-- **TRIMFX > ROUTING:** the routing preset (CHAIN, PER EFFECT, PARALLEL); the full routing is on
-  **MASTER > ROUTE** (A), below.
+- **TRIMFX > ROUTING:** the routing preset (CHAIN, PER EFFECT, PARALLEL): left / right change it, A opens the
+  full routing page (also on **MASTER > ROUTE**), below.
 
 Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
 dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;
@@ -408,8 +408,10 @@ dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt`
 output and buffer, and the lines under SETUP still show the hardware and the counters.
 
 **The ROUTING page** (A on **MASTER > ROUTE**) says what each module hears and where it goes, on a
-multichannel interface (a MixPre-6's six inputs, say). Kept in `routing.txt`, for the device, not the preset.
-The modules are listed in signal order (TONE, then ORDER's three), each with three rows:
+multichannel interface (a MixPre-6's six inputs, say). It is brickio's routing page, the same in every app
+(`lib/brickio/uaroute.h`). Kept in `routing.txt`, for the device, not the preset, one line a module
+(`DELAY=in:3-4 out:3-4 keep`; the first version's numbers are still read). The modules are listed in signal
+order (TONE, then ORDER's three), each with its rows:
 - **IN:** **FROM** the module before it (the first: the main input), as the chain always has; **MAIN IN**, the
   pair chosen on the audio pop-up (IN CH); an input pair (**IN 1-2** .. **7-8**); or one input channel
   (**IN 1** .. **IN 8**).
@@ -419,6 +421,8 @@ The modules are listed in signal order (TONE, then ORDER's three), each with thr
   after the last); **MAIN OUT**, into the main mix, MASTER, out on the audio pop-up's OUT CH pair; an output
   pair; or one output channel (both sides summed). A module out on its own has MASTER's IN, OUT, DRY and
   safety limiter of its own.
+- **IN MAIN MIX** (for a module out on its own): **YES**, it goes into the main mix as well; **NO** (the
+  default), it leaves it.
 
 **PRESET** sets them all: **CHAIN** (the default: the four in a chain, with ROUTE's SERIES / SEND), **PER
 EFFECT** (each module its own insert, side by side: TONE in and out on 1-2, MOD 3-4, DELAY 5-6, REVERB 7-8),

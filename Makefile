@@ -19,7 +19,7 @@ VERSION  ?= $(shell sed -n 's/^\#define TFX_VERSION "\([^"]*\)".*/\1/p' src/main
 DSP      := src/engine.c src/tone.c src/modu.c src/delay.c src/verb.c src/bloom.c src/midiverb2.c src/master/master.c
 # lib/brickio: USB audio and MIDI for the TrimUI apps, shared (see lib/brickio/README.md)
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
-            lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c
+            lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c lib/brickio/uaroute.c
 SRC      := src/main.c $(DSP) src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2

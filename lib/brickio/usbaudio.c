@@ -199,9 +199,9 @@ static void pick_choice(const char *key, const char *v)
 {
     int k;
     if (!strcmp(key, "tune")) set_tune = atoi(v) ? 1 : 0;
-    else if (!strcmp(key, "driver")) set_driver = !strcmp(v, "builtin") ? 0 : 1;
+    else if (!strcmp(key, "driver")) set_driver = !strcmp(v, "builtin") || !strcmp(v, "built-in") ? 0 : 1;
     else if (!strncmp(key, "driver@", 7) && key[7] && (k = devset_slot(key + 7, 1)) >= 0)
-        devset[k].driver = !strcmp(v, "builtin") ? 0 : !strcmp(v, "new") ? 1 : -1;
+        devset[k].driver = !strcmp(v, "builtin") || !strcmp(v, "built-in") ? 0 : !strcmp(v, "new") ? 1 : -1;
     else if (!strncmp(key, "usbconfig@", 10) && key[10] && (k = devset_slot(key + 10, 1)) >= 0) devset[k].usbcfg = atoi(v) > 0 ? atoi(v) : 0;
     else if (!strncmp(key, "clock@", 6) && key[6] && (k = devset_slot(key + 6, 1)) >= 0) snprintf(devset[k].clock, sizeof devset[k].clock, "%s", v);
 }
@@ -302,7 +302,7 @@ static void driver_for(const char *app)
     snprintf(envn, sizeof envn, "%s_DRIVER", app);
     const char *e = getenv(envn);
     driver_env = e && *e;
-    if (e && (!strcmp(e, "builtin") || !strcmp(e, "0"))) return; /* (the environment wins over every choice) */
+    if (e && (!strcmp(e, "builtin") || !strcmp(e, "built-in") || !strcmp(e, "0"))) return; /* (the environment wins over every choice) */
     driver_general = driver_env || set_driver != 0;
     int any = driver_general;
     for (int i = 0; i < NDEVSET && !any; i++) any = devset[i].key[0] && devset[i].driver == 1;
@@ -878,7 +878,7 @@ static int read_hw(int card, int capture, char *out, int n, int *period)
  * one (48, 96, 192 ... 3072): the position of a USB interface moves a packet (48 frames at 48 kHz) at a time, and
  * a period of whole packets ends on one. The MixPre-6 II ran 48 x 2 clean where 64 x 2 didn't (BrickIO Probe) */
 static int pow2(int b) { return b > 0 && !(b & (b - 1)); }
-static int valid_buffer(int b) { return b >= 32 && b <= 4096 && (pow2(b) || (b % 3 == 0 && pow2(b / 3) && b >= 48)); }
+static int valid_buffer(int b) { return uad_valid_buffer(b); }
 /* the buffers in frames for 48 kHz, scaled to the rate (192 kHz: four times the frames, the same time) */
 static int rmul(void) { return rate_hz > 96000 ? 4 : rate_hz > 48000 ? 2 : 1; }
 static int sdl_start(void) { return 256 * rmul(); }
@@ -1294,9 +1294,11 @@ static void load(void)
         else if (!strncmp(line, "auto@", 5) && valid_buffer(atoi(v))) {
             int k = auto_slot(line + 5, "", 1);
             if (k >= 0) snprintf(autobuf[k].id, sizeof autobuf[k].id, "%s", line + 5), autobuf[k].frames = atoi(v);
-        } else if (!strncmp(line, "buffer@", 7))
+        } else if (!strncmp(line, "buffer@", 7)) {
             for (int i = 0; i < NDEVBUF; i++)
                 if (!devbuf[i].id[0]) { snprintf(devbuf[i].id, sizeof devbuf[i].id, "%s", line + 7), devbuf[i].frames = atoi(v); break; }
+        } else if (!strncmp(line, "periods3@", 9) || !strncmp(line, "auto@", 5)) /* (0.7.3: said, not dropped silently) */
+            lg("AUDIO", "audio.txt: %s=%s left out: not a buffer the apps take (32, 48, 64, 96, 128 ... 4096)", line, v);
     }
     fclose(f);
 }
@@ -1423,8 +1425,8 @@ void ua_start(const UaConfig *c)
     if (*tune_note()) lg("AUDIO", "audio mode: %s", tune_note());
     else if (!tune_env && set_tune == 0) lg("AUDIO", "audio mode: off (chosen on the audio pop-up, kept in audio.txt)");
     if (*kd_note()) lg("AUDIO", "driver: %s", kd_note());
-    if (*drv_note) lg("AUDIO", "driver: %s", drv_note), drv_note[0] = 0;
     else if (!driver_env && set_driver == 0) lg("AUDIO", "driver: the built-in one (chosen on the audio pop-up, kept in audio.txt)");
+    if (*drv_note) lg("AUDIO", "driver: %s", drv_note), drv_note[0] = 0;
     load();
     char envn[64];
     snprintf(envn, sizeof envn, "%s_BUFFER", cfg.app);
