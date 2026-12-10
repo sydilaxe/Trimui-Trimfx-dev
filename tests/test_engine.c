@@ -416,6 +416,51 @@ int main(int argc, char **argv)
         for (int m = 0; m < NMOD; m++) free(li[m]), free(lo[m]);
     }
 
+    /* routed: TONE from the main input on to MOD, MOD into the main mix, DELAY from its own input out on its own,
+     * REVERB from its own input (summed to mono) into the main mix because its output isn't there. All bypassed, so
+     * what goes where can be checked sample for sample (TONE's look-ahead apart) */
+    {
+        Patch p;
+        patch_default(&p);
+        for (int m = 0; m < NMOD; m++) p.m[m].bypass = 1;
+        float *A = calloc(2 * (size_t)SR, sizeof(float)), *B = calloc(2 * (size_t)SR, sizeof(float)), *C = calloc(2 * (size_t)SR, sizeof(float));
+        float *mo = calloc(2 * (size_t)SR, sizeof(float)), *dout = calloc(2 * (size_t)SR, sizeof(float));
+        for (int i = 0; i < SR; i++) {
+            A[2 * i] = A[2 * i + 1] = 0.04f * sinf(6.2831853f * 220.f * i / SR);
+            B[2 * i] = 0.04f * sinf(6.2831853f * 330.f * i / SR), B[2 * i + 1] = -B[2 * i];
+            C[2 * i] = 0.04f * sinf(6.2831853f * 550.f * i / SR), C[2 * i + 1] = 0.02f * sinf(6.2831853f * 770.f * i / SR);
+        }
+        EngRoute rt;
+        eng_route_chain(&rt);
+        CHECK(eng_route_is_chain(&rt), "the chain routing is the chain");
+        rt.dest[M_MOD] = EDEST_MAIN;
+        rt.from_prev[M_DELAY] = 0, rt.dest[M_DELAY] = EDEST_OWN;
+        rt.from_prev[M_VERB] = 0, rt.dest[M_VERB] = EDEST_OWN, rt.mono_out[M_VERB] = 1;
+        CHECK(!eng_route_is_chain(&rt), "a routing that isn't the chain");
+        const float *ins[NMOD] = {NULL, NULL, B, C};
+        float *outs[NMOD] = {NULL, NULL, dout, NULL};
+        engine_reset(e);
+        engine_process_routed(e, &p, &rt, A, mo, ins, outs, SR);
+        int lat = tone_latency();
+        float wm = 0.f, wd = 0.f;
+        for (int i = lat + 64; i < SR; i++) {
+            float cm = 0.5f * (C[2 * i] + C[2 * i + 1]);
+            wm = fmaxf(wm, fmaxf(fabsf(mo[2 * i] - A[2 * (i - lat)] - cm), fabsf(mo[2 * i + 1] - A[2 * (i - lat) + 1] - cm)));
+            wd = fmaxf(wd, fmaxf(fabsf(dout[2 * i] - B[2 * i]), fabsf(dout[2 * i + 1] - B[2 * i + 1])));
+        }
+        CHECK(wm < 2e-3f, "routed: the main out is TONE > MOD plus REVERB in mono (off by %.5f)", wm);
+        CHECK(wd < 1e-3f, "routed: DELAY's own out is its own input (off by %.5f)", wd);
+        /* MOD takes an input of its own: TONE, set to go on to it, goes into the main mix instead */
+        rt.from_prev[M_MOD] = 0;
+        const float *ins2[NMOD] = {NULL, NULL, NULL, NULL};
+        float *outs2[NMOD] = {NULL, NULL, NULL, NULL};
+        engine_reset(e);
+        engine_process_routed(e, &p, &rt, A, mo, ins2, outs2, SR);
+        float r = rms(mo + 2 * (lat + 64), SR - lat - 64);
+        CHECK(fabsf(r - rms(A, SR)) < 0.1f * rms(A, SR), "routed: NEXT into a module with its own input goes into the main mix (rms %.4f)", r);
+        free(A), free(B), free(C), free(mo), free(dout);
+    }
+
     printf("\n%d checks, %d failed. Engine cost: %.1f%% of one host core on average, worst %.1f%% (%s)\n", checks,
            fails, 100.0 * cpu_total / audio_total, 100.0 * worst, worst_name);
     engine_free(e);

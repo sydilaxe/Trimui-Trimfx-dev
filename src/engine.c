@@ -50,8 +50,8 @@ struct Engine {
     Slot s[NMOD];
     float tdry[2][TONE_LAT];
     int tdw;
-    Lane ln[NMOD];
-    int split;          /* the block running is PER EFFECT: each module its own lane, ROUTE not used */
+    Lane ln[NMOD + 1];  /* each module's own (when it has an input or an output of its own), and the main one */
+    int split;          /* the block running is routed (engine_process_routed): ROUTE not used */
     int route;          /* the ROUTE running */
     float rdip;         /* the effects' level around a ROUTE change: 1 .. 0 */
     float in_pk[2], out_pk[2];
@@ -254,7 +254,7 @@ void engine_reset(Engine *e)
     memset(e->s, 0, sizeof e->s);
     memset(e->tdry, 0, sizeof e->tdry);
     memset(e->ln, 0, sizeof e->ln);
-    for (int k = 0; k < NMOD; k++) e->ln[k].lim = 1.f, e->ln[k].fresh = 1;
+    for (int k = 0; k <= NMOD; k++) e->ln[k].lim = 1.f, e->ln[k].fresh = 1;
     e->lg_lim_min = 1.f;
     e->fresh = 1;
 }
@@ -479,7 +479,6 @@ static void lane_in(Engine *e, Lane *L, const Patch *p, const float *in, float *
         if (a > e->in_pk[0]) e->in_pk[0] = a;
         if (b > e->in_pk[1]) e->in_pk[1] = b;
         if (fmaxf(a, b) > e->lg_in) e->lg_in = fmaxf(a, b);
-        if (fmaxf(a, b) > e->lane_in_pk[L - e->ln]) e->lane_in_pk[L - e->ln] = fmaxf(a, b);
     }
 }
 
@@ -526,14 +525,13 @@ static void lane_out(Engine *e, Lane *L, const Patch *p, const float *il, const 
         if (out) out[2 * i] = a, out[2 * i + 1] = b;
         if (fabsf(a) > e->out_pk[0]) e->out_pk[0] = fabsf(a);
         if (fabsf(b) > e->out_pk[1]) e->out_pk[1] = fabsf(b);
-        if (fmaxf(fabsf(a), fabsf(b)) > e->lane_out_pk[L - e->ln]) e->lane_out_pk[L - e->ln] = fmaxf(fabsf(a), fabsf(b));
     }
 }
 
 static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
 {
     float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
-    Lane *L = &e->ln[0];
+    Lane *L = &e->ln[NMOD];
     e->split = 0;
     lane_in(e, L, p, in, il, ir, l, r, n);
     /* ROUTE: changed while sounding, the effects dip out for 10 ms and it changes while silent */
@@ -561,18 +559,51 @@ static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
     lane_out(e, L, p, il, ir, l, r, tone_latency(), send ? xl : NULL, send ? xr : NULL, pass0, pass1, rd0, rd1, out, n);
 }
 
-/* PER EFFECT: each module on its own lane, side by side, each an insert of its own */
-static void block_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n)
+static float peak2(const float *l, const float *r, int n)
 {
+    float pk = 0.f;
+    for (int i = 0; i < n; i++) pk = fmaxf(pk, fmaxf(fabsf(l[i]), fabsf(r[i])));
+    return pk;
+}
+
+/* routed: the modules in ORDER (TONE first), each from the one before it or an input of its own, each on to the
+ * next, into the main mix or out on its own. SERIES only */
+static void block_routed(Engine *e, const Patch *p, const EngRoute *rt, const float *main_in, float *main_out,
+                         const float *const in[NMOD], float *const out[NMOD], int n)
+{
+    float ml[MOD_BLOCK], mr[MOD_BLOCK], mil[MOD_BLOCK], mir[MOD_BLOCK]; /* the main input: with MASTER > IN, and as it came */
+    float pl[MOD_BLOCK], pr[MOD_BLOCK];                                 /* what the module before made (the main input, first) */
+    float xl[MOD_BLOCK] = {0}, xr[MOD_BLOCK] = {0};                     /* the main mix */
     e->split = 1;
-    for (int m = 0; m < NMOD; m++) {
+    lane_in(e, &e->ln[NMOD], p, main_in, mil, mir, ml, mr, n);
+    memcpy(pl, ml, sizeof(float) * n);
+    memcpy(pr, mr, sizeof(float) * n);
+    int O[NMOD] = {M_TONE};
+    eng_order(p->order, O + 1);
+    for (int j = 0; j < NMOD; j++) {
+        int m = O[j];
         float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
-        Lane *L = &e->ln[m];
-        lane_in(e, L, p, in[m], il, ir, l, r, n);
+        if (rt->from_prev[m]) {
+            memcpy(l, pl, sizeof(float) * n), memcpy(r, pr, sizeof(float) * n);
+            memcpy(il, pl, sizeof(float) * n), memcpy(ir, pr, sizeof(float) * n);
+        } else
+            lane_in(e, &e->ln[m], p, in[m], il, ir, l, r, n);
+        e->lane_in_pk[m] = fmaxf(e->lane_in_pk[m], peak2(l, r, n));
         slot_block(e, m, p, l, r, n);
-        lane_out(e, L, p, il, ir, l, r, m == M_TONE ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f, out[m], n);
+        if (rt->mono_out[m])
+            for (int i = 0; i < n; i++) l[i] = r[i] = 0.5f * (l[i] + r[i]);
+        e->lane_out_pk[m] = fmaxf(e->lane_out_pk[m], peak2(l, r, n));
+        memcpy(pl, l, sizeof(float) * n), memcpy(pr, r, sizeof(float) * n);
+        /* on to the next only if it takes it (else, and after the last, into the main mix) */
+        if (rt->dest[m] == EDEST_NEXT && j + 1 < NMOD && rt->from_prev[O[j + 1]]) continue;
+        if (rt->dest[m] == EDEST_OWN && out[m])
+            lane_out(e, &e->ln[m], p, il, ir, l, r, m == M_TONE && !rt->from_prev[m] ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f,
+                     out[m], n);
+        else /* (an output the interface hasn't goes into the main mix too) */
+            for (int i = 0; i < n; i++) xl[i] += l[i], xr[i] += r[i];
     }
     e->fresh = 0;
+    lane_out(e, &e->ln[NMOD], p, mil, mir, xl, xr, rt->from_prev[M_TONE] ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f, main_out, n);
 }
 
 void engine_process(Engine *e, const Patch *p, const float *in, float *out, int n)
@@ -584,7 +615,8 @@ void engine_process(Engine *e, const Patch *p, const float *in, float *out, int 
     }
 }
 
-void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n)
+void engine_process_routed(Engine *e, const Patch *p, const EngRoute *rt, const float *main_in, float *main_out,
+                           const float *const in[NMOD], float *const out[NMOD], int n)
 {
     const float *i[NMOD];
     float *o[NMOD];
@@ -592,13 +624,37 @@ void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD]
     memcpy(o, out, sizeof o);
     while (n > 0) {
         int c = n > MOD_BLOCK ? MOD_BLOCK : n;
-        block_split(e, p, i, o, c);
+        block_routed(e, p, rt, main_in, main_out, i, o, c);
         for (int m = 0; m < NMOD; m++) {
             if (i[m]) i[m] += 2 * c;
             if (o[m]) o[m] += 2 * c;
         }
+        if (main_in) main_in += 2 * c;
+        if (main_out) main_out += 2 * c;
         n -= c;
     }
+}
+
+void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n)
+{
+    EngRoute rt;
+    eng_route_split(&rt);
+    engine_process_routed(e, p, &rt, NULL, NULL, in, out, n);
+}
+
+void eng_route_chain(EngRoute *rt)
+{
+    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 1, rt->dest[m] = EDEST_NEXT, rt->mono_out[m] = 0;
+}
+void eng_route_split(EngRoute *rt)
+{
+    for (int m = 0; m < NMOD; m++) rt->from_prev[m] = 0, rt->dest[m] = EDEST_OWN, rt->mono_out[m] = 0;
+}
+int eng_route_is_chain(const EngRoute *rt)
+{
+    for (int m = 0; m < NMOD; m++)
+        if (!rt->from_prev[m] || rt->mono_out[m] || rt->dest[m] != EDEST_NEXT) return 0;
+    return 1;
 }
 
 void engine_levels(Engine *e, EngLevels *lv)
