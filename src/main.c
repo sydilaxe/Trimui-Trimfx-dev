@@ -2587,6 +2587,20 @@ static int nav_test(void)
     nav_tap(BI_LEFT); nav_tap(BI_LEFT); nav_check("<- <- from L: back to REVERB", col == COL_VERB);
     nav_tap(BI_Y); nav_check("Y: HOLD", hold_on == 1);
     nav_tap(BI_Y);
+    /* the ROUTING page (brickio's): A on MASTER > ROUTE opens it; up / down, right change it; B closes it */
+    overlay = OV_NONE;
+    uar_fill_chain(&routing, NMOD);
+    set_col(COL_MASTER);
+    sel[col] = MR_ROUTE;
+    nav_tap(BI_A);
+    nav_check("A on ROUTE: the ROUTING page", overlay == OV_ROUTING && uar_page_is_open(&rpage));
+    nav_tap(BI_RIGHT);
+    nav_check("right on PRESET: PER EFFECT", route_which() == RP_PER_EFFECT);
+    nav_tap(BI_DOWN); nav_tap(BI_RIGHT);
+    nav_check("down, right: TONE's IN on", routing.l[M_TONE].in == UAR_IN_PAIR + 1);
+    nav_tap(BI_B);
+    nav_check("B closes it", overlay == OV_NONE);
+    uar_fill_chain(&routing, NMOD);
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
     return nav_fails ? 1 : 0;
 }
