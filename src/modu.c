@@ -94,6 +94,8 @@ static void triple(Modu *m, const float *p, const float *raw, const Patch *pt, f
     float gain = 2.f + Q * 0.2f;
     float g[3] = {0}, pl[3] = {0}, pr[3] = {0};
     static const float HOME[3] = {-0.8f, 0.f, 0.8f}; /* the three sit left, centre, right */
+    float sp = sync_phase(raw[9], pt); /* a followed clock: on its beat */
+    if (sp >= 0.f) m->rph = sp;
     for (int i = 0; i < n; i++) {
         float prev = m->rph;
         m->rph += rate / TFX_SR;
@@ -151,6 +153,8 @@ static void barber(Modu *m, const float *p, const float *raw, const Patch *pt, f
     float fb = p[1] * 0.85f, oct = 2.f + p[2] * 6.f, stereo = p[3] * 0.5f;
     int stages = STG[pstep(raw[4], 4)];
     float centre = expmap(p[5], 80.f, 1500.f), drift = p[6] * 0.15f, notch = p[7];
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat (a fall runs the cycle backwards) */
+    if (sp >= 0.f) m->bph = rate < 0.f && sp > 0.f ? 1.f - sp : sp;
     for (int i = 0; i < n; i++) {
         m->bph += rate / TFX_SR;
         m->bph -= floorf(m->bph);
@@ -217,6 +221,8 @@ static void spiral(Modu *m, const float *p, const float *raw, const Patch *pt, f
     float spread = p[3], lrate = sync_hz(raw[8], pt->bpm, expmap(p[4], 0.02f, 6.f)), ldepth = p[5];
     float lpk = onepole_coef(expmap(p[6], 300.f, 16000.f)), ring = p[7];
     if (!m->gon) m->gdt = dtime, m->gon = 1;
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat */
+    if (sp >= 0.f) m->slfo = sp;
     for (int i = 0; i < n; i++) {
         float dt = tap_glide(&m->gdt, dtime);
         m->slfo += lrate / TFX_SR;
@@ -256,6 +262,8 @@ static void choir(Modu *m, const float *p, const float *raw, const Patch *pt, fl
     float drift = p[5] * 1.5f, drive = 1.f + p[6] * p[6] * 10.f, stereo = p[7] * 1.5f;
     float gain = (0.9f + Q * 0.12f) / (0.7f + 0.3f * drive);
     float g[2][3] = {{0}}, fg[2][3] = {{0}};
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat */
+    if (sp >= 0.f) m->fph = sp;
     for (int i = 0; i < n; i++) {
         m->fph += rate / TFX_SR;
         m->fph -= floorf(m->fph);
@@ -339,6 +347,8 @@ static void orbit(Modu *m, const float *p, const float *raw, const Patch *pt, fl
     if (pstep(raw[8], NSYNC)) rate = (rate < 0.f ? -1.f : 1.f) * sync_hz(raw[8], pt->bpm, 0.f);
     float sat = p[3], dist = p[4], width = p[5], wob = p[6];
     float dmax = 0.0035f * TFX_SR * rad, haas = 0.0007f * TFX_SR * width;
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat (WOBBLE still wanders within the block) */
+    if (sp >= 0.f) m->oph = rate < 0.f && sp > 0.f ? 1.f - sp : sp;
     for (int i = 0; i < n; i++) {
         float jit = 1.f + wob * wander_tick(&m->ow, &m->rng, 0.7f);
         m->oph += rate * jit / TFX_SR;
@@ -379,6 +389,8 @@ static void liquid(Modu *m, const float *p, const float *raw, const Patch *pt, f
     float rate = sync_hz(raw[8], pt->bpm, expmap(p[0], 0.1f, 10.f)), depth = p[1], throb = p[2], vib = p[3];
     float centre = expmap(p[4], 150.f, 1200.f), fb = p[5] * 0.6f, stereo = p[6] * 0.5f, warm = p[7];
     float wk = onepole_coef(expmap(1.f - warm, 3000.f, 18000.f)), drive = 1.f + warm * 2.f;
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat */
+    if (sp >= 0.f) m->vph = sp;
     for (int i = 0; i < n; i++) {
         m->vph += rate / TFX_SR;
         m->vph -= floorf(m->vph);
@@ -423,6 +435,9 @@ static void tide(Modu *m, const float *p, const float *raw, const Patch *pt, flo
     int steep = pstep(raw[10], 2);
     float rate = sync_hz(raw[8], pt->bpm, expmap(p[0], 0.1f, 12.f)), depth = p[1], envr = p[2] * 2.f - 1.f, harm = p[3];
     float xk = onepole_coef(expmap(p[4], 200.f, 2000.f)), shape = p[5], pan = p[6], envd = p[7] * 2.f - 1.f;
+    /* a followed clock: on its beat, unless the playing moves the rate (ENV>RATE off centre) */
+    float sp = fabsf(envr) < 0.01f ? sync_phase(raw[8], pt) : -1.f;
+    if (sp >= 0.f) m->tph = sp;
     for (int i = 0; i < n; i++) {
         float lev = 0.5f * (fabsf(l[i]) + fabsf(r[i]));
         m->tenv += (lev - m->tenv) * fminf((lev > m->tenv ? 0.005f : 0.0002f) * es, 0.5f);
@@ -466,7 +481,8 @@ static void strings(Modu *m, const float *p, const float *raw, const Patch *pt, 
     float rate = sync_hz(raw[8], pt->bpm, expmap(p[4], 0.02f, 3.f)), stereo = p[5], warp = expmap(p[6], 0.5f, 2.f), vac = p[7];
     float norm = 3.6f / sqrtf(4.f + Q * 0.35f);
     /* coefficients: once a block (the bands do not move fast) */
-    m->sscan += rate * (float)n / TFX_SR;
+    float sp = sync_phase(raw[8], pt); /* a followed clock: on its beat */
+    m->sscan = sp >= 0.f ? sp : m->sscan + rate * (float)n / TFX_SR;
     m->sscan -= floorf(m->sscan);
     float centre = 0.5f + 0.45f * lfo_sin(m->sscan); /* where the scanning window sits, 0..1 across the bank */
     for (int b = 0; b < STR_BANDS; b++) {

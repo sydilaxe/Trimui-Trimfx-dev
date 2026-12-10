@@ -441,6 +441,13 @@ static void stutter(Delay *d, const float *p, const float *raw, const Patch *pt,
     float pitch = (p[3] * 2.f - 1.f) * 12.f, rev = p[4], decay = 0.55f + 0.45f * p[5], gate = 0.25f + 0.75f * p[6], spread = p[7];
     const float N = (float)(d->b[0].mask + 1);
     const float fade = fadeL;
+    /* a followed clock: the grid on its beat. A boundary the clock says is just past, and the grid not yet,
+     * still comes (on the next sample); one the grid has just passed isn't taken twice */
+    float cp = clock_phase(DIV[pstep(raw[0], 12)], pt);
+    if (cp >= 0.f) {
+        float want = cp * slice, dd = want - d->st_clock;
+        d->st_clock = dd < -0.5f * slice ? want + slice - 1.f : want;
+    }
     for (int i = 0; i < n; i++) {
         float x[2] = {l[i], r[i]};
         if (!pt->freeze_dly) {

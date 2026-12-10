@@ -14,6 +14,7 @@
 #include "kdrv.h"     /* the newer USB audio driver (kmod/snd-usb-audio-bk): loaded, the interfaces moved to it */
 #include "link.h"     /* the clock link between Bricks over USB (the bottom port as a device) */
 #include "linkpos.h"  /* the link's position message (F0 7D 'T' 'L') */
+#include "mcbeat.h"   /* a beat position for the musical clock to follow, for an app with no sequencer (an effect) */
 #include "mclock.h"   /* the musical clock: MIDI clock and the link, in and out, on one timeline */
 #include "mclockio.h" /* the musical clock wired to the MIDI ports and the link: one call, both ways */
 #include "midi.h"     /* USB MIDI: the devices, a reader thread, clock out, raw tap, SysEx hook */
