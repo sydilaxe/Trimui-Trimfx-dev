@@ -97,7 +97,7 @@ int kd_guard(int force)
         if (o) {
             fprintf(o, "The newer USB audio driver (%s) is off for this app: the last run with it %s.\n"
                        "The built-in driver is used instead. Delete this file to try the newer one again.\n",
-                    NEW, restarted ? "ended with the Brick restarting (a freeze?)" : "didn't end cleanly (the app crashed or was stopped)");
+                    NEW, restarted ? "ended with the Brick restarting (a freeze?)" : "didn't end cleanly (the app crashed or was killed)");
             fclose(o);
         }
         unlink(RUN);
@@ -125,42 +125,80 @@ static int write_to(const char *path, const char *s)
     return ok ? 0 : -1;
 }
 
-int kd_take(void)
+static int (*filter)(const char *key);
+void kd_filter(int (*want_new)(const char *key)) { filter = want_new; }
+
+/* an interface's device ("1-1.2:1.0": 1-1.2) as "vvvv:pppp"; 0 if unknown */
+static int dev_key(const char *iface, char *key, size_t n) /* (key: 24 bytes) */
 {
-    if (!kd_loaded()) return -1;
+    char p[256], v[8] = "", d[8] = "";
+    int l = (int)strcspn(iface, ":");
+    snprintf(p, sizeof p, "%s/sys/bus/usb/devices/%.*s/idVendor", root, l, iface);
+    FILE *f = fopen(p, "r");
+    if (f) { if (!fgets(v, sizeof v, f)) v[0] = 0; fclose(f); }
+    snprintf(p, sizeof p, "%s/sys/bus/usb/devices/%.*s/idProduct", root, l, iface);
+    f = fopen(p, "r");
+    if (f) { if (!fgets(d, sizeof d, f)) d[0] = 0; fclose(f); }
+    v[strcspn(v, "\r\n")] = 0, d[strcspn(d, "\r\n")] = 0;
+    if (!*v || !*d) return 0;
+    snprintf(key, n, "%s:%s", v, d);
+    return 1;
+}
+
+/* every interface on driver `from` moved to `to` (one that `to` won't take goes back to `from`); to the new
+ * driver, only the devices the filter wants there */
+static int move_all(const char *from, const char *to)
+{
     char p[256], names[16][64];
-    int n = 0;
-    drv(p, sizeof p, OLD, NULL);
+    int n = 0, kept = 0;
+    drv(p, sizeof p, from, NULL);
     DIR *d = opendir(p);
     if (!d) return 0;
     struct dirent *e;
     while ((e = readdir(d)) && n < 16) {
         size_t l = strlen(e->d_name);
-        if (strchr(e->d_name, ':') && l < sizeof names[0]) /* 1-1.2:1.0: an interface */
-            memcpy(names[n++], e->d_name, l + 1);
+        if (!strchr(e->d_name, ':') || l >= sizeof names[0]) continue; /* 1-1.2:1.0: an interface */
+        char key[24];
+        if (filter && !strcmp(to, NEW) && dev_key(e->d_name, key, sizeof key) && !filter(key)) { kept++; continue; }
+        memcpy(names[n++], e->d_name, l + 1);
     }
     closedir(d);
-    if (!n) return 0;
-    /* all off the built-in driver first: its control interface lets its streams go with it */
-    drv(p, sizeof p, OLD, "unbind");
+    if (!n) {
+        if (kept) snprintf(note, sizeof note, "no USB interface moved to %s: %d kept on the built-in driver (their setting)", to, kept);
+        return 0;
+    }
+    /* all off the first driver first: its control interface lets its streams go with it */
+    drv(p, sizeof p, from, "unbind");
     for (int i = 0; i < n; i++) write_to(p, names[i]);
-    /* then each to the new one: the control interface claims its streams and MIDI, which then answer busy */
-    drv(p, sizeof p, NEW, "bind");
+    /* then each to the other: the control interface claims its streams and MIDI, which then answer busy */
+    drv(p, sizeof p, to, "bind");
     for (int i = 0; i < n; i++) write_to(p, names[i]);
     int moved = 0, back = 0;
     struct stat st;
     char q[256];
     for (int i = 0; i < n; i++) {
-        drv(p, sizeof p, NEW, names[i]);
+        drv(p, sizeof p, to, names[i]);
         if (stat(p, &st) == 0) { moved++; continue; }
-        /* the new driver didn't take it: back to the built-in one, never left with none */
-        drv(q, sizeof q, OLD, "bind");
+        /* not taken: back where it was, never left with none */
+        drv(q, sizeof q, from, "bind");
         write_to(q, names[i]);
         back++;
     }
-    snprintf(note, sizeof note, "%d USB interface%s moved to %s%s", moved, moved == 1 ? "" : "s", NEW,
-             back ? ", the rest given back to the built-in driver" : "");
+    snprintf(note, sizeof note, "%d USB interface%s moved to %s%s%s", moved, moved == 1 ? "" : "s", to,
+             back ? ", the rest given back" : "", kept ? "; others kept on the built-in driver (their setting)" : "");
     return moved;
+}
+
+int kd_take(void)
+{
+    if (!kd_loaded()) return -1;
+    return move_all(OLD, NEW);
+}
+
+int kd_give_back(void)
+{
+    if (!kd_loaded()) return -1;
+    return move_all(NEW, OLD);
 }
 
 /* ---------------------------------------------------------------- 5.15's low-latency playback */
@@ -181,23 +219,26 @@ static int read_line(const char *path, char *out, size_t n)
 static int implicit_fb(int card)
 {
     char p[256], line[256];
-    snprintf(p, sizeof p, "%s/proc/asound/card%d/stream0", root, card);
-    FILE *f = fopen(p, "r");
-    if (!f) return 0;
     unsigned sync[16], data[16];
-    int ns = 0, nd = 0, dir = 0; /* 1 playback, 2 capture */
-    while (fgets(line, sizeof line, f)) {
-        unsigned ep;
-        char *q;
-        if (!strncmp(line, "Playback:", 9)) dir = 1;
-        else if (!strncmp(line, "Capture:", 8)) dir = 2;
-        else if ((q = strstr(line, "Sync Endpoint: 0x"))) {
-            if (dir == 1 && ns < 16 && sscanf(q, "Sync Endpoint: 0x%x", &ep) == 1) sync[ns++] = ep;
-        } else if ((q = strstr(line, "Endpoint: 0x"))) {
-            if (dir == 2 && nd < 16 && sscanf(q, "Endpoint: 0x%x", &ep) == 1) data[nd++] = ep;
+    int ns = 0, nd = 0;
+    for (int s = 0; s < 8; s++) { /* (every PCM device's stream file: the interface's streams may be on more than one) */
+        snprintf(p, sizeof p, "%s/proc/asound/card%d/stream%d", root, card, s);
+        FILE *f = fopen(p, "r");
+        if (!f) { if (s > 0) break; continue; }
+        int dir = 0; /* 1 playback, 2 capture */
+        while (fgets(line, sizeof line, f)) {
+            unsigned ep;
+            char *q;
+            if (!strncmp(line, "Playback:", 9)) dir = 1;
+            else if (!strncmp(line, "Capture:", 8)) dir = 2;
+            else if ((q = strstr(line, "Sync Endpoint: 0x"))) {
+                if (dir == 1 && ns < 16 && sscanf(q, "Sync Endpoint: 0x%x", &ep) == 1) sync[ns++] = ep;
+            } else if ((q = strstr(line, "Endpoint: 0x"))) {
+                if (dir == 2 && nd < 16 && sscanf(q, "Endpoint: 0x%x", &ep) == 1) data[nd++] = ep;
+            }
         }
+        fclose(f);
     }
-    fclose(f);
     for (int i = 0; i < ns; i++)
         for (int j = 0; j < nd; j++)
             if (sync[i] == data[j]) return 1;

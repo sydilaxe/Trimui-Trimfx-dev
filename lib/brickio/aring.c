@@ -4,7 +4,19 @@
 #include <math.h>
 #include <string.h>
 
-#define MASK (AR_FRAMES - 1)
+/* the ring's frames for ch channels in the same memory (AR_FRAMES * 4 floats, AR_FRAMES frames at most): a power of two */
+static unsigned cap_of(int ch)
+{
+    unsigned c = AR_FRAMES;
+    while (c * (unsigned)ch > AR_FRAMES * 4u) c >>= 1;
+    return c;
+}
+static int ch_of(const ARing *r)
+{
+    int c = atomic_load_explicit(&r->ch, memory_order_relaxed);
+    return c >= 1 && c <= AR_MAXCH ? c : 2;
+}
+int ar_channels(const ARing *r) { return ch_of(r); }
 #define MAX_DEV 0.004  /* the farthest the reader runs from the writer's rate: 4000 ppm */
 #define XF 64          /* crossfades and fades, frames */
 
@@ -21,17 +33,30 @@ void ar_push(ARing *r, const float *src, int frames, int src_ch, int pair, uint6
 {
     unsigned w = atomic_load_explicit(&r->w, memory_order_relaxed), rd = atomic_load_explicit(&r->r, memory_order_acquire);
     if (src_ch < 1) return;
+    const int ch = ch_of(r);
+    const unsigned cap = cap_of(ch), mask = cap - 1;
+    if (pair == AR_ALL && ch == 2 && src_ch <= 2) pair = 0; /* (stereo, or mono into both sides: as a pair) */
     int a = pair * 2, b = a + 1;
     if (b >= src_ch) a = 0, b = src_ch > 1 ? 1 : 0; /* a pair the interface hasn't: the first; mono: both */
     int clips = 0;
     for (int i = 0; i < frames; i++) {
-        if (w - rd >= AR_FRAMES - 8) { atomic_fetch_add(&r->overflows, 1); break; } /* the reader stopped */
-        float x = src[i * src_ch + a], y = src[i * src_ch + b];
-        if (x != x) x = 0.f; /* never a NaN */
-        if (y != y) y = 0.f;
-        if (fabsf(x) >= 0.9999f || fabsf(y) >= 0.9999f) clips++;
-        r->buf[2 * (w & MASK)] = x;
-        r->buf[2 * (w & MASK) + 1] = y;
+        if (w - rd >= cap - 8) { atomic_fetch_add(&r->overflows, 1); break; } /* the reader stopped */
+        float *d = r->buf + (size_t)ch * (w & mask);
+        if (pair == AR_ALL) {
+            for (int c = 0; c < ch; c++) {
+                float x = c < src_ch ? src[i * src_ch + c] : 0.f;
+                if (x != x) x = 0.f;
+                if (fabsf(x) >= 0.9999f) clips++;
+                d[c] = x;
+            }
+        } else {
+            float x = src[i * src_ch + a], y = src[i * src_ch + b];
+            if (x != x) x = 0.f; /* never a NaN */
+            if (y != y) y = 0.f;
+            if (fabsf(x) >= 0.9999f || fabsf(y) >= 0.9999f) clips++;
+            d[0] = x, d[1] = y;
+            for (int c = 2; c < ch; c++) d[c] = 0.f;
+        }
         w++;
     }
     atomic_store_explicit(&r->w_time, now_ns, memory_order_relaxed);
@@ -40,15 +65,18 @@ void ar_push(ARing *r, const float *src, int frames, int src_ch, int pair, uint6
 }
 
 /* cubic (Catmull-Rom) between frames i and i+1, at t */
-static inline float cubic(const float *b, unsigned i, int c, float t)
+static inline float cubic(const float *b, unsigned i, int c, float t, int ch, unsigned mask)
 {
-    float y0 = b[2 * ((i - 1) & MASK) + c], y1 = b[2 * (i & MASK) + c], y2 = b[2 * ((i + 1) & MASK) + c], y3 = b[2 * ((i + 2) & MASK) + c];
+    float y0 = b[ch * ((i - 1) & mask) + c], y1 = b[ch * (i & mask) + c], y2 = b[ch * ((i + 1) & mask) + c], y3 = b[ch * ((i + 2) & mask) + c];
     return y1 + 0.5f * t * (y2 - y0 + t * (2.f * y0 - 5.f * y1 + 4.f * y2 - y3 + t * (3.f * (y1 - y2) + y3 - y0)));
 }
 
 int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
 {
     unsigned w = atomic_load_explicit(&r->w, memory_order_acquire);
+    const int ch = ch_of(r);
+    const unsigned cap = cap_of(ch), mask = cap - 1;
+    const size_t fl = (size_t)ch * (size_t)frames;
     if (atomic_exchange_explicit(&r->reset, 0, memory_order_acq_rel)) {
         r->pos = (double)w, r->primed = 0, r->avg = 0.0, r->integ = 0.0, r->ratio = 1.0, r->calm = 0.0;
         r->resample = 0, r->ex_t = 0.0, r->slipping = 0;
@@ -64,7 +92,7 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
      * margin (jitter) and a reserve to fade out over */
     double reads = atomic_load_explicit(&r->locked, memory_order_relaxed) ? 1.0 : 1.5;
     double target = 0.5 * in_block + reads * frames + (double)margin + XF + 4.0;
-    if (target > AR_FRAMES / 2) target = AR_FRAMES / 2;
+    if (target > cap / 2) target = cap / 2;
     double fill = (double)w - r->pos;
     atomic_store_explicit(&r->fill, fill > 0 ? (unsigned)fill : 0u, memory_order_relaxed);
     atomic_store_explicit(&r->target, (unsigned)target, memory_order_relaxed);
@@ -73,7 +101,7 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
         if (fill >= target) {
             r->primed = 1, r->fade_in = 1, r->avg = target, r->integ = 0.0, r->ratio = 1.0;
         } else {
-            memset(dst, 0, sizeof(float) * 2 * (size_t)frames);
+            memset(dst, 0, sizeof(float) * fl);
             if (fill < 0) r->pos = (double)w; /* (after a restart that raced the writer) */
             atomic_store(&r->r, (unsigned)r->pos);
             return 0;
@@ -92,10 +120,9 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
         unsigned p = (unsigned)r->pos;
         for (int i = 0; i < got; i++) {
             float g = (float)(got - i) / (float)(got + 1);
-            dst[2 * i] = r->buf[2 * ((p + (unsigned)i) & MASK)] * g;
-            dst[2 * i + 1] = r->buf[2 * ((p + (unsigned)i) & MASK) + 1] * g;
+            for (int c = 0; c < ch; c++) dst[ch * i + c] = r->buf[(size_t)ch * ((p + (unsigned)i) & mask) + (size_t)c] * g;
         }
-        for (int i = got; i < frames; i++) dst[2 * i] = dst[2 * i + 1] = 0.f;
+        for (size_t i = (size_t)got * (size_t)ch; i < fl; i++) dst[i] = 0.f;
         r->pos = (double)w; /* what is left is from before the gap: drop it, prime on fresh input */
         r->primed = 0;
         atomic_store(&r->r, (unsigned)r->pos);
@@ -176,16 +203,14 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
     for (int i = 0; i < frames; i++) {
         unsigned bi = (unsigned)to;
         float bt = (float)(to - floor(to));
-        float L = cubic(r->buf, bi, 0, bt), R = cubic(r->buf, bi, 1, bt);
-        if (skip != 0.0 && i < XF) {
-            unsigned ai = (unsigned)from;
-            float at = (float)(from - floor(from)), x = (float)i / XF;
-            L = cubic(r->buf, ai, 0, at) * (1.f - x) + L * x;
-            R = cubic(r->buf, ai, 1, at) * (1.f - x) + R * x;
+        float x = skip != 0.0 && i < XF ? (float)i / XF : 1.f, fi = r->fade_in && i < XF ? (float)i / XF : 1.f;
+        unsigned ai = (unsigned)from;
+        float at = (float)(from - floor(from));
+        for (int c = 0; c < ch; c++) {
+            float v = cubic(r->buf, bi, c, bt, ch, mask);
+            if (x < 1.f) v = cubic(r->buf, ai, c, at, ch, mask) * (1.f - x) + v * x;
+            dst[ch * i + c] = v * fi;
         }
-        if (r->fade_in && i < XF) { float x = (float)i / XF; L *= x; R *= x; }
-        dst[2 * i] = L;
-        dst[2 * i + 1] = R;
         from += r->ratio;
         to += r->ratio;
     }

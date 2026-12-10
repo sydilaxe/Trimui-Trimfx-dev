@@ -27,6 +27,8 @@ export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/lib"
 # export TFX_AUDIO=Scarlett     # output: the device whose name has this in it
 # export TFX_AUDIO=internal     # output: the speaker / headphones (by default they stay silent with no USB output)
 # export TFX_INPUT=Scarlett     # input: the same, for the capture side
+# In audio.txt (this folder), for an interface with more than one clock source (the MCHStreamer):
+#   clock@<vendor:product>=internal|adat   e.g. clock@2752:0019=adat (the audio pop-up's CLOCK row sets it)
 # export TFX_JOYMAP=A=1,B=0     # another firmware's button numbers
 # export TFX_LEDS=0             # leave the LEDs alone
 # export TFX_LED_BAR=meter      # top bar: the output level meter instead of the chain

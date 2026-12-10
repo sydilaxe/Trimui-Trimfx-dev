@@ -5,6 +5,8 @@
  * The rows, named as HI5's AUDIO pop-up names them:
  *   OUTPUT / INPUT      the device: AUTO (a USB interface first) or one by name; kept in audio.txt
  *   OUT CH / IN CH      the pair of a multichannel interface (shown when it has more than two)
+ *   CLOCK               the interface's clock source, where it has more than one (the MCHStreamer: its own, or
+ *                       its ADAT input's), kept for it; shown NOT LOCKED when the source has no signal (0.7.2)
  *   BUFFER              AUTO or 32 .. 2048 frames: the latency, kept for each interface
  *   LATENCY             A: the round trip measured, with a cable from the output to the input
  *   AUDIO MODE          the processor at full speed, interrupts off the audio cores (tune.h): off now, on from

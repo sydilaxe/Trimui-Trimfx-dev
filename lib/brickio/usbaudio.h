@@ -3,8 +3,8 @@
  * sydilaxe TrimUI apps (TrimFX first; Conduit and the others to follow). Self-contained: SDL2 and
  * aring.c, no other part of the app.
  *
- * The app gives one function that turns stereo input into stereo output, 48 kHz float; this does
- * the rest:
+ * The app gives one function that turns stereo input into stereo output, 48 kHz float (or, from 0.7, every
+ * channel the interface has, at any rate or the interface's own); this does the rest:
  *   - picks the USB interface first, for input and output (by name, or by the kernel's list of
  *     USB-Audio cards, as many show only a product name), follows hot-plugging, keeps a choice made
  *     in SETUP across hot-plugs and restarts (audio.txt)
@@ -33,6 +33,13 @@
  *     interface won't (<app>_NATIVE=0 off)
  *   - AUTO on the direct path starts at 64 frames (the least latency), grows if the interface can't
  *     keep up, and remembers where it settled for that interface (audio.txt auto@<card>=)
+ *   - an interface it has never seen (0.7, uadev.h): what each of its settings offers is read (format,
+ *     channels and rates together, every PCM device), so it opens the most channels the rate allows, on
+ *     the device that has them; its settings are kept by its USB identity ("auto@0926:0206=", older
+ *     card-name entries still read); the rate can be the interface's own (UA_RATE_DEVICE); every channel
+ *     can go to the app (process_mc); the newer driver can be chosen for it alone ("driver@0926:0206=new"
+ *     or "=builtin"), and so can a USB configuration with more channels ("usbconfig@0926:0206=2", or
+ *     <app>_USBCONFIG=more for any interface that has one)
  * Costs: the ring's cubic interpolation, a few dozen operations a frame; nothing on the main thread
  * but a status check each frame. */
 #pragma once
@@ -50,12 +57,25 @@ typedef struct {
     /* optional: the output was (re)opened, with this many frames a callback (for the app's log) */
     void (*opened)(int frames, const char *device);
     /* new in brickio 0.1 (0 keeps the old behaviour) */
-    int rate;          /* frames a second: 44100, 48000 (0: 48000), 88200 or 96000. On the direct path the
-                        * interface must run it (no resampling there): one that can't uses the SDL path */
+    int rate;          /* frames a second (0: 48000), 8000 to 384000 (before 0.7: 44100, 48000, 88200 or
+                        * 96000), or UA_RATE_DEVICE. One the interface can't run is converted by ALSA */
     int no_input;      /* 1: playback only (a synth): no input is opened, and a USB output runs straight
                         * through ALSA from one real-time thread (duplex.c), float to the interface's own
                         * 24- or 32-bit format at the very end */
+    /* new in brickio 0.7 (0 keeps the old behaviour) */
+    /* every channel the interface has, instead of process's one stereo pair: in is in_ch interleaved (0: no
+     * input), out out_ch interleaved, zeroed before the call; clipped and counted after it. Up to 32 each way
+     * on the direct path, 8 through SDL. The channel counts can change when the interface does (a hot-plug):
+     * read them each call. process may then be NULL */
+    void (*process_mc)(const float *in, int in_ch, float *out, int out_ch, int frames, int have_input, void *ud);
+    /* the rate the audio runs at, decided (UA_RATE_DEVICE: each time the interface changes), called on the
+     * main thread before the first process call at that rate, with the audio stopped */
+    void (*rate_changed)(int hz, void *ud);
 } UaConfig;
+
+/* UaConfig.rate: the interface's own rate (48000 if it runs it, else the one it runs nearest), for an app
+ * that runs at any rate (it reads it from rate_changed or ua_status). <app>_RATE=<hz> then chooses one */
+#define UA_RATE_DEVICE (-1)
 
 /* first thing, before SDL_Init: the audio threads get cores of their own, and every thread started
  * from here on (SDL's own: its device watch, its video) keeps to the others. The audio mode starts
@@ -77,7 +97,9 @@ void ua_event(const SDL_Event *e);
 /* main thread, each frame: the watchdog, the buffer, the logs (through UaConfig.log: LATENCY each time
  * it changes, ISSUE for each 10 s with dropouts, clips or reopens in it, SUMMARY at ua_stop). Returns
  * UA_NOTE_* bits for the app to show (ua_note_text gives a line for each) */
-enum { UA_NOTE_GUARD = 1, UA_NOTE_UNGUARD = 2, UA_NOTE_BUFFER = 4, UA_NOTE_REOPEN = 8 };
+enum { UA_NOTE_GUARD = 1, UA_NOTE_UNGUARD = 2, UA_NOTE_BUFFER = 4, UA_NOTE_REOPEN = 8,
+       UA_NOTE_CLOCK = 16, /* 0.7.2: the interface's clock source isn't locked (ua_clock) */
+       UA_NOTE_LAST = UA_NOTE_CLOCK /* loop `for (b = 1; b <= UA_NOTE_LAST; b <<= 1)` to get every note, new ones too */ };
 int ua_tick(void);
 const char *ua_note_text(int note, char *buf, int n);
 /* the devices closed, everything put back, the run's SUMMARY logged; the newer driver's safety net
@@ -88,7 +110,7 @@ void ua_stop(void);
 void ua_cycle_device(int capture, int dir); /* AUTO (USB first), then each device */
 void ua_cycle_pair(int capture, int dir);   /* channels 1-2, 3-4... of a multichannel interface */
 void ua_keep_buffer(void);                  /* the buffer running now kept as this interface's (saved) */
-void ua_cycle_buffer(int dir);              /* AUTO, 32 (DUPLEX only: 64 elsewhere), 64, 128, ... 2048 */
+void ua_cycle_buffer(int dir);              /* AUTO, 32, 48 (DUPLEX only: 64 elsewhere), 64, 96, 128, ... 2048 */
 
 /* the round trip, measured: needs a cable from the output to the input (the effects go quiet for
  * about 2 s). ua_latency_result: 1 running, 2 done (ms set), -1 nothing came back, 0 not run */
@@ -136,6 +158,9 @@ typedef struct {
      * they change with the path, the buffer or the DUPLEX measurement, not with each callback */
     float in_ms, out_ms;              /* from the sound arriving to the app having it; from the app's
                                        * frame to the interface (the interface's own converters apart) */
+    /* new in brickio 0.7 */
+    int multichannel;                 /* process_mc: every channel goes to the app (in_ch / out_ch) */
+    char key_out[24];                 /* the output interface's identity in audio.txt ("0926:0206") */
 } UaStatus;
 void ua_status(UaStatus *s);
 
@@ -155,3 +180,10 @@ void ua_set_driver(int on);  /* from the next start; on also deletes driver-off.
 int ua_wifi_state(void);   /* -1 not the audio mode's to change (the app keeps it, or no audio mode); 0 off; 1 on.
                             * ua_wifi changes it */
 int ua_no_input(void);     /* UaConfig.no_input: a synth, no input opened */
+/* new in 0.7.2: the output interface's clock source (uaclock.h), for one that has more than one (the MCHStreamer:
+ * its own, or its ADAT input's). The number of sources (0 or 1: nothing to choose); name: the one in use, short
+ * ("ADAT"); valid: locked 1, not 0, not said -1 */
+int ua_clock(char *name, int n, int *valid);
+/* the next source (dir 1) or the one before (-1): kept for the interface (clock@<key> in audio.txt), and the audio
+ * opened again on it */
+void ua_cycle_clock(int dir);

@@ -161,6 +161,7 @@ static inline int rts_irq_steer(int card, int core, RtsIrq *saved, char *note, i
         int have = 0;
         for (int i = 0; i < saved->n; i++) have |= saved->e[i].irq == irq;
         if (!strcmp(was, core_s)) { moved++; continue; } /* already there */
+        if (!have && saved->n >= RTS_IRQS) continue; /* (no room to remember it: left, so it is never left moved) */
         if (rts_write_file(p, core_s) != 0) continue;
         if (!have && saved->n < RTS_IRQS) {
             saved->e[saved->n].irq = irq;

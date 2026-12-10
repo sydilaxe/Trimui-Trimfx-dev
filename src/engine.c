@@ -31,6 +31,17 @@ typedef struct {
                          * going in fades in too (else its first echo starts on a hard edge: a click) */
 } Slot;
 
+/* a way through the engine, from an input pair to an output pair: the whole chain (lane 0), or under
+ * PER EFFECT one module's own (lane m for module m). MASTER's IN, OUT and DRY and the safety limiter are
+ * each lane's own */
+typedef struct {
+    float in_g, out_g, dry;
+    float xdry[2][TONE_LAT]; /* MASTER > DRY: the input, as late as the lane (TONE's look-ahead, where TONE is in it) */
+    int xdw;
+    float lim;          /* the safety limiter's gain */
+    int fresh;          /* not run yet (or reset): its levels start where the patch has them */
+} Lane;
+
 struct Engine {
     Tone tone;
     Modu mo;
@@ -39,12 +50,10 @@ struct Engine {
     Slot s[NMOD];
     float tdry[2][TONE_LAT];
     int tdw;
-    float xdry[2][TONE_LAT]; /* MASTER > DRY: the input, as late as the chain (TONE's look-ahead) */
-    int xdw;
+    Lane ln[NMOD];
+    int split;          /* the block running is PER EFFECT: each module its own lane, ROUTE not used */
     int route;          /* the ROUTE running */
     float rdip;         /* the effects' level around a ROUTE change: 1 .. 0 */
-    float in_g, out_g, dry;
-    float lim;          /* the safety limiter's gain */
     float in_pk[2], out_pk[2];
     float lg_in, lg_pre, lg_lim_min; /* the log's (engine_levels) */
     unsigned lg_hits;
@@ -243,8 +252,8 @@ void engine_reset(Engine *e)
     verb_reset(&e->vb, 0);
     memset(e->s, 0, sizeof e->s);
     memset(e->tdry, 0, sizeof e->tdry);
-    memset(e->xdry, 0, sizeof e->xdry);
-    e->lim = 1.f;
+    memset(e->ln, 0, sizeof e->ln);
+    for (int k = 0; k < NMOD; k++) e->ln[k].lim = 1.f, e->ln[k].fresh = 1;
     e->lg_lim_min = 1.f;
     e->fresh = 1;
 }
@@ -417,7 +426,7 @@ static void slot_block(Engine *e, int m, const Patch *pt, float *l, float *r, in
 
     float wg0 = mix_level(mix0), wg1 = mix_level(s->mix), pk = 0.f;
     /* SEND: MOD, DELAY and REVERB pass on what they hear and add their wet to it */
-    int send = m != M_TONE && e->route == ROUTE_SEND;
+    int send = m != M_TONE && !e->split && e->route == ROUTE_SEND;
     for (int i = 0; i < n; i++) {
         float t = (float)i / (float)n;
         float wg = (wg0 + (wg1 - wg0) * t) * (env0 + (env1 - env0) * t) * (dip0 + (dip1 - dip0) * t);
@@ -454,25 +463,76 @@ static float chain_pass(const Engine *e)
     return (1.f - e->s[M_MOD].act) * (1.f - e->s[M_DELAY].act) * (1.f - e->s[M_VERB].act);
 }
 
-static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
+/* a lane's input: MASTER > IN on it, the meters. in: interleaved stereo, or NULL (silence) */
+static void lane_in(Engine *e, Lane *L, const Patch *p, const float *in, float *il, float *ir, float *l, float *r, int n)
 {
-    float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
-    float ing = db2lin(clampf(p->in_db, -24.f, 24.f)), outg = db2lin(clampf(p->out_db, -24.f, 24.f));
-    if (e->fresh) e->in_g = ing, e->out_g = outg, e->dry = p->dry;
-    float ig0 = e->in_g, og0 = e->out_g, dr0 = e->dry;
-    float k = 1.f - expf(-(float)n / (0.03f * TFX_SR));
-    e->in_g += (ing - e->in_g) * k;
-    e->out_g += (outg - e->out_g) * k;
-    e->dry += (clampf(p->dry, 0.f, 1.f) - e->dry) * k;
+    float ing = db2lin(clampf(p->in_db, -24.f, 24.f));
+    if (L->fresh) L->in_g = ing;
+    float ig0 = L->in_g, k = 1.f - expf(-(float)n / (0.03f * TFX_SR));
+    L->in_g += (ing - L->in_g) * k;
     for (int i = 0; i < n; i++) {
-        float t = (float)i / (float)n, g = ig0 + (e->in_g - ig0) * t;
-        il[i] = in[2 * i]; ir[i] = in[2 * i + 1];
+        float t = (float)i / (float)n, g = ig0 + (L->in_g - ig0) * t;
+        il[i] = in ? in[2 * i] : 0.f; ir[i] = in ? in[2 * i + 1] : 0.f;
         l[i] = il[i] * g; r[i] = ir[i] * g;
         float a = fabsf(il[i]), b = fabsf(ir[i]);
         if (a > e->in_pk[0]) e->in_pk[0] = a;
         if (b > e->in_pk[1]) e->in_pk[1] = b;
         if (fmaxf(a, b) > e->lg_in) e->lg_in = fmaxf(a, b);
     }
+}
+
+/* a lane's output: MASTER > OUT and DRY, the safety limiter. l, r: what the lane's modules made; il, ir: its
+ * input (for DRY, delayed by lat). out: interleaved stereo, or NULL (made and thrown away). The chain's ROUTE
+ * (xl, xr non-NULL: SEND takes the signal from TONE away again) and its dip around a change (rd0 .. rd1) */
+static void lane_out(Engine *e, Lane *L, const Patch *p, const float *il, const float *ir, const float *l, const float *r,
+                     int lat, const float *xl, const float *xr, float pass0, float pass1, float rd0, float rd1, float *out, int n)
+{
+    float outg = db2lin(clampf(p->out_db, -24.f, 24.f));
+    if (L->fresh) L->out_g = outg, L->dry = clampf(p->dry, 0.f, 1.f);
+    L->fresh = 0;
+    float og0 = L->out_g, dr0 = L->dry, k = 1.f - expf(-(float)n / (0.03f * TFX_SR));
+    L->out_g += (outg - L->out_g) * k;
+    L->dry += (clampf(p->dry, 0.f, 1.f) - L->dry) * k;
+    for (int i = 0; i < n; i++) {
+        float t = (float)i / (float)n;
+        float og = og0 + (L->out_g - og0) * t, dg = dr0 + (L->dry - dr0) * t;
+        /* MASTER > DRY: the input, as late as the lane (else the two comb-filter) */
+        L->xdry[0][L->xdw] = il[i]; L->xdry[1][L->xdw] = ir[i];
+        int rd = (L->xdw - lat + TONE_LAT) % TONE_LAT;
+        float dryl = L->xdry[0][rd], dryr = L->xdry[1][rd];
+        L->xdw = (L->xdw + 1) % TONE_LAT;
+        float wl = l[i], wr = r[i];
+        if (xl) {
+            /* only the effects: what came from TONE is taken away, unless MOD, DELAY and REVERB
+             * are all bypassed (then TONE's own sound comes out, as in SERIES) */
+            float keep = 1.f - (pass0 + (pass1 - pass0) * t);
+            wl -= xl[i] * keep; wr -= xr[i] * keep;
+        }
+        float rg = rd0 + (rd1 - rd0) * t;
+        float a = wl * rg * og + dryl * dg, b = wr * rg * og + dryr * dg;
+        /* the safety limiter: instant down to keep the peak near -1 dBFS, back up over ~0.3 s,
+         * then a soft clip for what slips past */
+        float raw_pk = fmaxf(fabsf(a), fabsf(b)), pk = raw_pk * L->lim;
+        if (raw_pk > e->lg_pre) e->lg_pre = raw_pk;
+        if (pk > 0.89f) {
+            if (L->lim > 0.999f) e->lg_hits++; /* a new cut, not one still recovering */
+            L->lim *= 0.89f / pk;
+            if (L->lim < e->lg_lim_min) e->lg_lim_min = L->lim;
+        }
+        else L->lim += (1.f - L->lim) * 0.00007f;
+        a = softclip(a * L->lim); b = softclip(b * L->lim);
+        if (out) out[2 * i] = a, out[2 * i + 1] = b;
+        if (fabsf(a) > e->out_pk[0]) e->out_pk[0] = fabsf(a);
+        if (fabsf(b) > e->out_pk[1]) e->out_pk[1] = fabsf(b);
+    }
+}
+
+static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
+{
+    float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
+    Lane *L = &e->ln[0];
+    e->split = 0;
+    lane_in(e, L, p, in, il, ir, l, r, n);
     /* ROUTE: changed while sounding, the effects dip out for 10 ms and it changes while silent */
     int want = p->route == ROUTE_SEND ? ROUTE_SEND : ROUTE_SERIES;
     if (e->fresh) e->route = want, e->rdip = 1.f;
@@ -494,39 +554,22 @@ static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
     e->fresh = 0;
     float pass1 = chain_pass(e);
     if (pass0 < 0.f) pass0 = pass1;
-    int lat = tone_latency();
-    for (int i = 0; i < n; i++) {
-        float t = (float)i / (float)n;
-        float og = og0 + (e->out_g - og0) * t, dg = dr0 + (e->dry - dr0) * t;
-        /* MASTER > DRY: the input, as late as the chain (else the two comb-filter) */
-        e->xdry[0][e->xdw] = il[i]; e->xdry[1][e->xdw] = ir[i];
-        int rd = (e->xdw - lat + TONE_LAT) % TONE_LAT;
-        float dryl = e->xdry[0][rd], dryr = e->xdry[1][rd];
-        e->xdw = (e->xdw + 1) % TONE_LAT;
-        float wl = l[i], wr = r[i];
-        if (e->route == ROUTE_SEND) {
-            /* only the effects: what came from TONE is taken away, unless MOD, DELAY and REVERB
-             * are all bypassed (then TONE's own sound comes out, as in SERIES) */
-            float keep = 1.f - (pass0 + (pass1 - pass0) * t);
-            wl -= xl[i] * keep; wr -= xr[i] * keep;
-        }
-        float rg = rd0 + (rd1 - rd0) * t;
-        float a = wl * rg * og + dryl * dg, b = wr * rg * og + dryr * dg;
-        /* the safety limiter: instant down to keep the peak near -1 dBFS, back up over ~0.3 s,
-         * then a soft clip for what slips past */
-        float raw_pk = fmaxf(fabsf(a), fabsf(b)), pk = raw_pk * e->lim;
-        if (raw_pk > e->lg_pre) e->lg_pre = raw_pk;
-        if (pk > 0.89f) {
-            if (e->lim > 0.999f) e->lg_hits++; /* a new cut, not one still recovering */
-            e->lim *= 0.89f / pk;
-            if (e->lim < e->lg_lim_min) e->lg_lim_min = e->lim;
-        }
-        else e->lim += (1.f - e->lim) * 0.00007f;
-        a = softclip(a * e->lim); b = softclip(b * e->lim);
-        out[2 * i] = a; out[2 * i + 1] = b;
-        if (fabsf(a) > e->out_pk[0]) e->out_pk[0] = fabsf(a);
-        if (fabsf(b) > e->out_pk[1]) e->out_pk[1] = fabsf(b);
+    int send = e->route == ROUTE_SEND;
+    lane_out(e, L, p, il, ir, l, r, tone_latency(), send ? xl : NULL, send ? xr : NULL, pass0, pass1, rd0, rd1, out, n);
+}
+
+/* PER EFFECT: each module on its own lane, side by side, each an insert of its own */
+static void block_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n)
+{
+    e->split = 1;
+    for (int m = 0; m < NMOD; m++) {
+        float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
+        Lane *L = &e->ln[m];
+        lane_in(e, L, p, in[m], il, ir, l, r, n);
+        slot_block(e, m, p, l, r, n);
+        lane_out(e, L, p, il, ir, l, r, m == M_TONE ? tone_latency() : 0, NULL, NULL, 0.f, 0.f, 1.f, 1.f, out[m], n);
     }
+    e->fresh = 0;
 }
 
 void engine_process(Engine *e, const Patch *p, const float *in, float *out, int n)
@@ -535,6 +578,23 @@ void engine_process(Engine *e, const Patch *p, const float *in, float *out, int 
         int c = n > MOD_BLOCK ? MOD_BLOCK : n;
         block(e, p, in, out, c);
         in += 2 * c; out += 2 * c; n -= c;
+    }
+}
+
+void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n)
+{
+    const float *i[NMOD];
+    float *o[NMOD];
+    memcpy(i, in, sizeof i);
+    memcpy(o, out, sizeof o);
+    while (n > 0) {
+        int c = n > MOD_BLOCK ? MOD_BLOCK : n;
+        block_split(e, p, i, o, c);
+        for (int m = 0; m < NMOD; m++) {
+            if (i[m]) i[m] += 2 * c;
+            if (o[m]) o[m] += 2 * c;
+        }
+        n -= c;
     }
 }
 

@@ -388,7 +388,9 @@ means TrimFX's output is hitting full scale: turn MASTER > OUT down. The top bar
 in every TrimUI app on brickio. The effects keep running under it. Up / down choose a row, left / right (or
 Y / X) change it, A runs it, B or MENU closes it:
 - **OUTPUT / INPUT:** AUTO, or a device.
-- **OUT CH / IN CH:** the pair on a multichannel interface.
+- **OUT CH / IN CH:** the pair on a multichannel interface (under MULTICHANNEL CHAIN).
+- **CLOCK:** the interface's clock source, for one that has more than one (the MCHStreamer: its own or its
+  ADAT input's). A toast says **CLOCK ... NOT LOCKED** when the source has no signal.
 - **BUFFER:** AUTO, or 32-2048 frames, with the delay it makes. AUTO starts at 256 frames (about 30 ms
   round trip). It matches a longer period if the interface has one, and grows a step if the output keeps
   running dry. **A keeps the buffer running now** (AUTO's, after it grew) as that interface's own, so the
@@ -397,6 +399,16 @@ Y / X) change it, A runs it, B or MENU closes it:
 - **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from the
   next start.
 - **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
+- **TRIMFX > MULTICHANNEL:** what a multichannel interface's channels carry (kept in `multichannel.txt`):
+  - **CHAIN** (the default): the four modules in a chain, as always, from the IN CH pair to the OUT CH pair
+    (1-2 unless you choose another).
+  - **PER EFFECT:** each module is its own insert, side by side, not a chain: four sends and four returns.
+    TONE takes in 1-2 and returns on out 1-2, MOD 3-4, DELAY 5-6, REVERB 7-8. MASTER's IN, OUT, DRY and
+    the speaker guard work on each one; ORDER and ROUTE don't apply. On an interface with fewer channels,
+    the modules use the pairs there are: a module with no output pair is bypassed, and its row on the
+    pop-up says **BYPASSED: NOT ON THIS INTERFACE**; one with no input pair hears silence (**NO INPUT**).
+    A mono channel at the end of an odd count feeds both sides and takes both sides summed.
+  The change dips the sound for 10 ms, so it can be made while playing.
 
 Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
 dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;

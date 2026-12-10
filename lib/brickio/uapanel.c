@@ -45,7 +45,7 @@ void uap_menu_combo(void)
 int uap_menu_held(void) { return menu_down; }
 
 /* ---------------------------------------------------------------- the rows */
-enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_APP };
+enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_APP };
 #define MAXROWS 40
 static const UapRow *app_rows;
 static int napp;
@@ -71,6 +71,7 @@ static int rows_now(int *ids)
     if (in) ids[n++] = R_IN;
     if (s.out_ch > 2) ids[n++] = R_OUTPAIR;
     if (in && s.in_ch > 2) ids[n++] = R_INPAIR;
+    if (ua_clock(NULL, 0, NULL) > 1) ids[n++] = R_CLOCK;
     ids[n++] = R_BUFFER;
     if (in) ids[n++] = R_LATENCY;
     ids[n++] = R_MODE;
@@ -82,7 +83,7 @@ static int rows_now(int *ids)
 
 static const char *label(int id)
 {
-    static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "BUFFER", "LATENCY", /* as HI5's */
+    static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "CLOCK", "BUFFER", "LATENCY", /* as HI5's */
                                     "AUDIO MODE", "DRIVER", "WI-FI"};
     return id >= R_APP ? app_rows[id - R_APP].label : l[id];
 }
@@ -104,6 +105,13 @@ static void value(int id, char *v, int n)
     case R_INPAIR: {
         int ch = id == R_INPAIR ? s.in_ch : s.out_ch, pr = id == R_INPAIR ? s.in_pair : s.out_pair;
         snprintf(v, (size_t)n, "%d-%d of %d", pr * 2 + 1, pr * 2 + 2, ch);
+        break;
+    }
+    case R_CLOCK: {
+        char nm[64];
+        int ok;
+        ua_clock(nm, sizeof nm, &ok);
+        snprintf(v, (size_t)n, "%s%s", nm, ok == 0 ? "  NOT LOCKED" : ok == 1 ? "  (locked)" : "");
         break;
     }
     case R_BUFFER:
@@ -147,6 +155,7 @@ static void adjust(int id, int dir)
     case R_OUTPAIR: ua_cycle_pair(0, dir); break;
     case R_INPAIR: ua_cycle_pair(1, dir); break;
     case R_BUFFER: ua_cycle_buffer(dir); break;
+    case R_CLOCK: ua_cycle_clock(dir); break;
     case R_MODE: if (!ua_tune_forced()) ua_set_tune(dir > 0); break;
     case R_DRIVER: if (!ua_driver_forced()) ua_set_driver(dir > 0); break;
     case R_WIFI: ua_wifi(dir > 0); break;
