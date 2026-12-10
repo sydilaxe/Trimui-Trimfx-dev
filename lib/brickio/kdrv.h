@@ -27,7 +27,13 @@
 int kd_load(const char *ko);
 /* interfaces moved to the new driver (0: none to move), -1 if it isn't loaded */
 int kd_take(void);
+/* which devices kd_take moves (new in 0.7): want_new(key) says, for a device's "vvvv:pppp" (USB vendor and
+ * product), 1 to the newer driver, 0 left on the built-in one. NULL: every device (as before) */
+void kd_filter(int (*want_new)(const char *key));
 int kd_loaded(void);
+/* the other way (the probe, comparing the two): every interface on the new driver back to the built-in one;
+ * the number moved, -1 if the new one isn't loaded. New in 0.7 */
+int kd_give_back(void);
 /* the last thing done or refused, one line, for the log */
 const char *kd_note(void);
 /* 1: go ahead (driver.run written), 0: the built-in driver this time (kd_note says why). force: past a

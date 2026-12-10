@@ -100,12 +100,21 @@ unsigned engine_audio_clears(const Engine *e);
 void engine_reset(Engine *e);
 /* n frames of interleaved stereo in, out (may be the same) */
 void engine_process(Engine *e, const Patch *p, const float *in, float *out, int n);
+/* PER EFFECT (a multichannel interface): the four modules side by side, each its own insert, not a chain.
+ * Module m hears in[m] and makes out[m], n frames of interleaved stereo each; in[m] NULL: silence, out[m]
+ * NULL: made and thrown away (the module still runs, so a tail rings out and nothing jumps when its pair
+ * comes back). MASTER's IN, OUT, DRY and the safety limiter work on each lane; ORDER and ROUTE don't apply.
+ * A bypassed module passes its input on, as in the chain */
+void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n);
 
 typedef struct {
     float in_pk[2], out_pk[2];     /* peaks since the last read, linear */
     float mod_pk[NMOD];            /* each module's output */
     float gr_db;                   /* TONE's gain reduction */
     int algo_now[NMOD];
+    /* each lane's input and output, linear, the louder side: PER EFFECT's four (lane m is module m's);
+     * in the chain, lane 0 alone */
+    float lane_in_pk[NMOD], lane_out_pk[NMOD];
 } EngMeters;
 /* read (and reset) the meters: from the UI thread, lock-free (approximate) */
 void engine_meters(Engine *e, EngMeters *m);

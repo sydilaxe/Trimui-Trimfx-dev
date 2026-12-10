@@ -372,6 +372,50 @@ int main(int argc, char **argv)
         free(q);
     }
 
+    /* PER EFFECT: four lanes side by side. A bypassed module passes its own input straight on, and what goes
+     * into one lane comes out of that lane only */
+    {
+        Patch p;
+        patch_default(&p);
+        for (int m = 0; m < NMOD; m++) p.m[m].bypass = 1;
+        float *li[NMOD], *lo[NMOD];
+        for (int m = 0; m < NMOD; m++) {
+            li[m] = calloc(2 * (size_t)SR, sizeof(float)), lo[m] = calloc(2 * (size_t)SR, sizeof(float));
+            for (int i = 0; i < 2 * SR; i++) li[m][i] = 0.05f * sinf(6.2831853f * (110.f + 50.f * m) * (float)(i / 2) / SR + (float)(i & 1));
+        }
+        engine_reset(e);
+        engine_process_split(e, &p, (const float *const *)li, lo, SR);
+        int lat = tone_latency();
+        for (int m = 0; m < NMOD; m++) {
+            int d = m == M_TONE ? lat : 0;
+            float worst = 0.f;
+            for (int i = 2 * (d + 64); i < 2 * SR; i++) worst = fmaxf(worst, fabsf(lo[m][i] - li[m][i - 2 * d]));
+            CHECK(worst < 1e-3f, "PER EFFECT, %s bypassed: its own input comes out (off by %.5f)", eng_info(m)->name, worst);
+        }
+        /* DELAY alone gets sound, on: the others stay silent */
+        p.m[M_DELAY].bypass = 0;
+        for (int m = 0; m < NMOD; m++)
+            if (m != M_DELAY) memset(li[m], 0, sizeof(float) * 2 * SR);
+        engine_reset(e);
+        EngMeters mt;
+        engine_meters(e, &mt); /* (read and cleared: the meters count from here) */
+        float *nul[NMOD] = {lo[0], lo[1], lo[2], NULL}; /* REVERB's lane has no pair: made and thrown away */
+        engine_process_split(e, &p, (const float *const *)li, nul, SR);
+        CHECK(rms(lo[M_DELAY], SR) > 0.005f, "PER EFFECT: DELAY's lane sounds (rms %.4f)", rms(lo[M_DELAY], SR));
+        CHECK(rms(lo[M_TONE], SR) < 1e-5f && rms(lo[M_MOD], SR) < 1e-5f, "PER EFFECT: the other lanes stay silent (%.2e, %.2e)",
+              rms(lo[M_TONE], SR), rms(lo[M_MOD], SR));
+        engine_meters(e, &mt);
+        CHECK(mt.lane_in_pk[M_DELAY] > 0.04f && mt.lane_out_pk[M_DELAY] > 0.01f && mt.lane_in_pk[M_TONE] == 0.f && mt.lane_out_pk[M_MOD] < 1e-4f,
+              "PER EFFECT meters: DELAY's lane in %.3f out %.3f, the others quiet", mt.lane_in_pk[M_DELAY], mt.lane_out_pk[M_DELAY]);
+        /* back to the chain: no NaN, still sounds */
+        for (int i = 0; i < 2 * SR; i++) li[0][i] = 0.05f * sinf(6.2831853f * 220.f * (float)(i / 2) / SR);
+        engine_process(e, &p, li[0], lo[0], SR);
+        int finite = 1;
+        for (int i = 0; i < 2 * SR; i++) finite &= isfinite(lo[0][i]);
+        CHECK(finite && rms(lo[0], SR) > 0.005f, "PER EFFECT, then the chain: sounds (rms %.4f)", rms(lo[0], SR));
+        for (int m = 0; m < NMOD; m++) free(li[m]), free(lo[m]);
+    }
+
     printf("\n%d checks, %d failed. Engine cost: %.1f%% of one host core on average, worst %.1f%% (%s)\n", checks,
            fails, 100.0 * cpu_total / audio_total, 100.0 * worst, worst_name);
     engine_free(e);

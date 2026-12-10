@@ -83,20 +83,99 @@ static int take(Patch *into)
  * usbaudio (shared with the other TrimUI apps); here only what TrimFX makes of the sound. */
 static Engine *eng;
 
-/* the audio thread: stereo in (silence while there is none), stereo out */
-static void process(const float *in, float *out, int frames, int have_input, void *ud)
+/* MULTICHANNEL (kept in multichannel.txt): what a multichannel interface's channels carry.
+ *   CHAIN       the four modules in a chain, as always: in the input pair chosen in the audio pop-up (IN CH),
+ *               out the output pair chosen there (OUT CH, 1-2 by default)
+ *   PER EFFECT  each module its own insert, side by side (four sends, four returns): TONE in 1-2 out 1-2,
+ *               MOD 3-4, DELAY 5-6, REVERB 7-8. A module whose output pair the interface hasn't is
+ *               bypassed (it runs on silence, its sound thrown away); an input it hasn't is silence.
+ * A mono channel (an interface with an odd count) feeds both sides, and takes both sides summed */
+enum { MC_CHAIN, MC_PER_EFFECT, NMC };
+static const char *const MC_N[NMC] = {"CHAIN", "PER EFFECT"};
+static atomic_int mc_mode;                 /* the setting: the audio thread follows it */
+static atomic_int mc_in_pair, mc_out_pair; /* CHAIN: the pairs chosen in the audio pop-up (from ua_status) */
+static int mc_tour_ch = -1;                /* the screenshot tour: an interface's channel count, both ways */
+
+/* channel c (from 0) of an interleaved block of ch channels, as stereo: a pair, a mono channel to both
+ * sides, or nothing (0) */
+static int take_pair(const float *in, int ch, int c, float *st, int frames)
 {
-    (void)ud, (void)have_input;
+    if (!in || c >= ch) return 0;
+    if (c + 1 < ch)
+        for (int i = 0; i < frames; i++) st[2 * i] = in[i * ch + c], st[2 * i + 1] = in[i * ch + c + 1];
+    else
+        for (int i = 0; i < frames; i++) st[2 * i] = st[2 * i + 1] = in[i * ch + c];
+    return 1;
+}
+/* stereo onto channel c and the next (or c alone, both sides summed, at the end of an odd count) */
+static void put_pair(float *out, int ch, int c, const float *st, int frames)
+{
+    if (c >= ch) return;
+    if (c + 1 < ch)
+        for (int i = 0; i < frames; i++) out[i * ch + c] = st[2 * i], out[i * ch + c + 1] = st[2 * i + 1];
+    else
+        for (int i = 0; i < frames; i++) out[i * ch + c] = 0.5f * (st[2 * i] + st[2 * i + 1]);
+}
+
+/* the audio thread: every channel of the interface in (in_ch, 0 with no input) and out (out_ch, zeroed),
+ * TrimFX's own routing (MULTICHANNEL). in_ch / out_ch change when the interface does: read each call */
+static void process_mc(const float *in, int in_ch, float *out, int out_ch, int frames, int have_input, void *ud)
+{
+    (void)ud;
     static Patch p;
-    static int have_p;
+    static int have_p, cur = -1;
+    static float gain = 1.f;                       /* dips to 0 around a change of MULTICHANNEL */
+    static float li[NMOD][4096 * 2], lo[NMOD][4096 * 2];
+    static float mon[4096 * 2];                    /* what the LEDs' meter and the log see: the chain's out, or
+                                                    * every lane's summed */
     static int16_t s16[4096 * 2]; /* a 16-bit copy for the LEDs' meter and the log's click check */
     if (frames > 4096) frames = 4096;
+    if (out_ch < 1) return;
     uint64_t t0 = perf_audio_begin(frames);
     if (take(&p)) have_p = 1;
-    if (have_p) engine_process(eng, &p, in, out, frames);
-    else memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+    if (!have_input || in_ch < 1) in = NULL, in_ch = 0;
+    int want = atomic_load_explicit(&mc_mode, memory_order_relaxed);
+    if (cur < 0) cur = want;
+    /* a change of MULTICHANNEL: out over 10 ms, changed while silent, back in over 10 ms */
+    float g0 = gain, step = (float)frames / (0.01f * 48000.f);
+    if (want != cur) {
+        gain = fmaxf(0.f, g0 - step);
+        if (g0 <= 0.f) cur = want, gain = 0.f;
+    } else
+        gain = fminf(1.f, g0 + step);
+
+    if (!have_p) memset(mon, 0, sizeof(float) * 2 * (size_t)frames);
+    else if (cur == MC_CHAIN) {
+        int ip = 2 * atomic_load_explicit(&mc_in_pair, memory_order_relaxed);
+        int op = 2 * atomic_load_explicit(&mc_out_pair, memory_order_relaxed);
+        if (ip >= in_ch) ip = 0;                /* (brickio keeps the pairs to what the interface has, but a */
+        if (op + 1 >= out_ch) op = 0;           /*  swap can come between its reading and ours) */
+        if (!take_pair(in, in_ch, ip, li[0], frames)) memset(li[0], 0, sizeof(float) * 2 * (size_t)frames);
+        engine_process(eng, &p, li[0], mon, frames);
+        put_pair(out, out_ch, op, mon, frames);
+    } else {
+        const float *lin[NMOD];
+        float *lout[NMOD];
+        for (int m = 0; m < NMOD; m++) {
+            lin[m] = take_pair(in, in_ch, 2 * m, li[m], frames) ? li[m] : NULL;
+            lout[m] = 2 * m < out_ch ? lo[m] : NULL;
+        }
+        engine_process_split(eng, &p, lin, lout, frames);
+        memset(mon, 0, sizeof(float) * 2 * (size_t)frames);
+        for (int m = 0; m < NMOD; m++) {
+            if (!lout[m]) continue;
+            put_pair(out, out_ch, 2 * m, lo[m], frames);
+            for (int i = 0; i < 2 * frames; i++) mon[i] += lo[m][i];
+        }
+    }
+    if (g0 < 1.f || gain < 1.f)
+        for (int i = 0; i < frames; i++) {
+            float g = g0 + (gain - g0) * (float)i / (float)frames;
+            for (int c = 0; c < out_ch; c++) out[i * out_ch + c] *= g;
+            mon[2 * i] *= g, mon[2 * i + 1] *= g;
+        }
     for (int i = 0; i < 2 * frames; i++) {
-        float v = out[i];
+        float v = mon[i];
         s16[i] = (int16_t)((v > 1.f ? 1.f : v < -1.f ? -1.f : v) * 32767.f);
     }
     ringleds_audio(s16, frames);
@@ -233,7 +312,7 @@ static int taps;
 static Uint32 last_change, saved_at;
 static int dirty;
 static EngMeters meters;
-static float vu_in[2], vu_out[2], vu_mod[NMOD];
+static float vu_in[2], vu_out[2], vu_mod[NMOD], vu_lane_in[NMOD], vu_lane_out[NMOD];
 static int factory_pick = 0;
 static int is_pro;
 
@@ -486,6 +565,63 @@ static void clock_load(void)
     fclose(f);
 }
 static void clock_apply(void) { midi_clock_out(clock_mode == CLK_SEND ? base.bpm : 0.f); }
+
+/* MULTICHANNEL: its own file, beside midiclock.txt, and its rows in the audio pop-up (under TRIMFX): the
+ * setting, and under PER EFFECT each module's channels on the interface open now */
+static void mc_path(char *out, int n) { snprintf(out, n, "%s/multichannel.txt", app_dir); }
+static void mc_save(void)
+{
+    char path[600];
+    mc_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (f) fprintf(f, "multichannel=%s\n", atomic_load(&mc_mode) == MC_PER_EFFECT ? "per-effect" : "chain"), fclose(f);
+}
+static void mc_load(void)
+{
+    char path[600], line[64];
+    mc_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (fgets(line, sizeof line, f)) atomic_store(&mc_mode, strstr(line, "per-effect") ? MC_PER_EFFECT : MC_CHAIN);
+    fclose(f);
+}
+static void mc_value(char *b, int n, void *ud) { (void)ud, snprintf(b, n, "%s", MC_N[atomic_load(&mc_mode)]); }
+/* "IN 3-4 > OUT 3-4", "IN 5 MONO > OUT 5-6", "NO INPUT > OUT 7-8", "BYPASSED: NOT ON THIS INTERFACE" */
+static void mc_lane_value(char *b, int n, void *ud)
+{
+    int c = 2 * (int)(intptr_t)ud;
+    UaStatus st;
+    ua_status(&st);
+    int ich = st.in_name[0] ? st.in_ch : 0, och = st.out_name[0] ? st.out_ch : 0;
+    if (mc_tour_ch >= 0) ich = och = mc_tour_ch;
+    if (c >= och) { snprintf(b, n, "BYPASSED: NOT ON THIS INTERFACE"); return; }
+    char i[24], o[24];
+    if (c + 1 < ich) snprintf(i, sizeof i, "IN %d-%d", c + 1, c + 2);
+    else if (c < ich) snprintf(i, sizeof i, "IN %d MONO", c + 1);
+    else snprintf(i, sizeof i, "NO INPUT");
+    if (c + 1 < och) snprintf(o, sizeof o, "OUT %d-%d", c + 1, c + 2);
+    else snprintf(o, sizeof o, "OUT %d MONO", c + 1);
+    snprintf(b, n, "%s > %s", i, o);
+}
+static void mc_rows(void);
+static void mc_adjust(int dir, void *ud)
+{
+    (void)dir, (void)ud;
+    int m = atomic_load(&mc_mode) == MC_CHAIN ? MC_PER_EFFECT : MC_CHAIN;
+    atomic_store(&mc_mode, m);
+    mc_save();
+    mc_rows();
+    perf_log("AUDIO", "multichannel: %s", MC_N[m]);
+}
+static void mc_press(void *ud) { mc_adjust(1, ud); }
+static const UapRow MC_ROWS[1 + NMOD] = {
+    {"MULTICHANNEL", mc_value, mc_adjust, mc_press, NULL},
+    {"  TONE", mc_lane_value, NULL, NULL, (void *)(intptr_t)M_TONE},
+    {"  MOD", mc_lane_value, NULL, NULL, (void *)(intptr_t)M_MOD},
+    {"  DELAY", mc_lane_value, NULL, NULL, (void *)(intptr_t)M_DELAY},
+    {"  REVERB", mc_lane_value, NULL, NULL, (void *)(intptr_t)M_VERB},
+};
+static void mc_rows(void) { uap_set_rows("TRIMFX", MC_ROWS, atomic_load(&mc_mode) == MC_PER_EFFECT ? 1 + NMOD : 1); }
 
 static void clock_tick(uint64_t t)
 {
@@ -1532,6 +1668,28 @@ static void pedal(int x, int m, int pass)
     int a = ms->algo, on = !ms->bypass, focused = col == m && !overlay, s = sel[m];
     int y = PED_Y;
     if (pass) {
+        if (atomic_load(&mc_mode) == MC_PER_EFFECT) {
+            /* PER EFFECT: the module's own insert, its input and its output, under the name (as MASTER's IN / OUT),
+             * green / amber / red; a module with no output pair on this interface says so */
+            UaStatus st;
+            ua_status(&st);
+            if (2 * m >= (mc_tour_ch >= 0 ? mc_tour_ch : st.out_name[0] ? st.out_ch : 0))
+                stamp_c(x + PED_W / 2, y + 36, "NOT ON THIS INTERFACE", 0, 0);
+            else
+                for (int k = 0; k < 2; k++) {
+                    float lv = k ? vu_lane_out[m] : vu_lane_in[m], db = lin2db(lv + 1e-9f);
+                    int seg = 16, lit = (int)(clampf((db + 48.f) / 48.f, 0.f, 1.f) * seg + 0.5f);
+                    int my = y + 32 + k * 15, bx = x + 50, bw = PED_W - 50 - 14;
+                    float sw = (float)bw / seg;
+                    stamp(x + 14, my - 9, k ? "OUT" : "IN", 0, 0);
+                    gfx_fill(bx - 2, my - 2, bw + 4, 10, 0x101114);
+                    for (int g = 0; g < seg; g++) {
+                        float sdb = -48.f + 48.f * (g + 1) / seg;
+                        uint32_t on = sdb > -3.f ? 0xff3a2a : sdb > -12.f ? 0xffb020 : 0x3ad06a;
+                        gfx_fill(bx + (int)(g * sw), my, (int)sw - 1, 6, g < lit ? on : gfx_mix(0x101114, on, 0.18f));
+                    }
+                }
+        }
         /* the level, a thin bar under the readout */
         float t = clampf((lin2db(vu_mod[m] + 1e-9f) + 48.f) / 48.f, 0.f, 1.f);
         gfx_fill(x + 30, y + 598, PED_W - 60, 3, 0x7a7c80);
@@ -2234,6 +2392,23 @@ static void tour(const char *path)
         shot(path, S[i].tag);
     }
     overlay = OV_NONE;
+    /* MULTICHANNEL PER EFFECT on a 6-channel interface: three inserts metering, REVERB not on it */
+    atomic_store(&mc_mode, MC_PER_EFFECT);
+    mc_tour_ch = 6;
+    for (int m = 0; m < NMOD; m++) vu_lane_in[m] = 0.08f + 0.15f * m, vu_lane_out[m] = 0.12f + 0.25f * m;
+    set_col(COL_DELAY);
+    sel[col] = R_K1;
+    build_live(0.f);
+    draw();
+    shot(path, "board_per_effect");
+    mc_rows();
+    uap_open(1);
+    draw();
+    shot(path, "audio_per_effect");
+    uap_open(0);
+    atomic_store(&mc_mode, MC_CHAIN);
+    mc_rows();
+    mc_tour_ch = -1;
     midimap_default();
     set_col(COL_MOD);
     sel[col] = R_K2;
@@ -2288,6 +2463,8 @@ int main(int argc, char **argv)
         snprintf(pin_cfg, sizeof pin_cfg, "%s/audio.txt", app_dir);
         ua_settings(pin_cfg);
         uap_set_title("TrimFX");
+        mc_load();
+        mc_rows();
     }
     ua_pin("TFX"); /* before any thread starts (the engine's helper, SDL's, MIDI's): they keep off the audio cores */
     perf_before_stat(log_input);
@@ -2352,8 +2529,12 @@ int main(int argc, char **argv)
     {
         static char audio_cfg[600];
         snprintf(audio_cfg, sizeof audio_cfg, "%s/audio.txt", app_dir);
-        UaConfig ac = {.app = "TFX", .speaker_guard = 1, .process = process, .log = perf_log, .settings = audio_cfg, .opened = audio_opened};
+        UaConfig ac = {.app = "TFX", .speaker_guard = 1, .process_mc = process_mc, .log = perf_log, .settings = audio_cfg, .opened = audio_opened};
         ua_start(&ac);
+        UaStatus st;
+        ua_status(&st);
+        atomic_store(&mc_in_pair, st.in_pair), atomic_store(&mc_out_pair, st.out_pair);
+        perf_log("AUDIO", "multichannel: %s", MC_N[atomic_load(&mc_mode)]);
     }
     midi_wake_type = SDL_RegisterEvents(1);
     if (midi_wake_type == (Uint32)-1) midi_wake_type = 0;
@@ -2394,7 +2575,7 @@ int main(int argc, char **argv)
         }
         {
             int notes = ua_tick();
-            for (int bit = 1; bit <= UA_NOTE_REOPEN; bit <<= 1)
+            for (int bit = 1; bit <= UA_NOTE_LAST; bit <<= 1)
                 if (notes & bit) { char nb[96]; toast("%s", ua_note_text(bit, nb, sizeof nb)); }
             /* MIDI clock: what goes out follows the tempo; an incoming one that stopped is let go */
             static float ck_sent;
@@ -2424,6 +2605,7 @@ int main(int argc, char **argv)
             UaStatus ast;
             ua_status(&ast);
             if (!rt_logged && ast.rt) rt_logged = 1, perf_audio_rt(ast.rt > 0);
+            atomic_store(&mc_in_pair, ast.in_pair), atomic_store(&mc_out_pair, ast.out_pair); /* (CHAIN's pairs) */
         }
         repeats();
         update_watch(t0);
@@ -2451,7 +2633,11 @@ int main(int argc, char **argv)
             vu_in[c] = fmaxf(meters.in_pk[c], vu_in[c] * 0.85f);
             vu_out[c] = fmaxf(meters.out_pk[c], vu_out[c] * 0.85f);
         }
-        for (int m = 0; m < NMOD; m++) vu_mod[m] = fmaxf(meters.mod_pk[m], vu_mod[m] * 0.85f);
+        for (int m = 0; m < NMOD; m++) {
+            vu_mod[m] = fmaxf(meters.mod_pk[m], vu_mod[m] * 0.85f);
+            vu_lane_in[m] = fmaxf(meters.lane_in_pk[m], vu_lane_in[m] * 0.85f);
+            vu_lane_out[m] = fmaxf(meters.lane_out_pk[m], vu_lane_out[m] * 0.85f);
+        }
 
         if (leds) {
             led_model();
