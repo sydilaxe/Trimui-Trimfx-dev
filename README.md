@@ -399,23 +399,34 @@ Y / X) change it, A runs it, B or MENU closes it:
 - **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from the
   next start.
 - **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
-- **TRIMFX > MULTICHANNEL:** what a multichannel interface's channels carry (kept in `multichannel.txt`):
-  - **CHAIN** (the default): the four modules in a chain, as always, from the IN CH pair to the OUT CH pair
-    (1-2 unless you choose another).
-  - **PER EFFECT:** each module is its own insert, side by side, not a chain: four sends and four returns.
-    TONE takes in 1-2 and returns on out 1-2, MOD 3-4, DELAY 5-6, REVERB 7-8. MASTER's IN, OUT, DRY and
-    the speaker guard work on each one; ORDER and ROUTE don't apply. On an interface with fewer channels,
-    the modules use the pairs there are: a module with no output pair is bypassed, and its row on the
-    pop-up says **BYPASSED: NOT ON THIS INTERFACE**; one with no input pair hears silence (**NO INPUT**).
-    A mono channel at the end of an odd count feeds both sides and takes both sides summed.
-    Each pedal then shows its own **IN** and **OUT** meters under its name (as MASTER's), or **NOT ON THIS
-    INTERFACE** for a module with no output pair.
-  The change dips the sound for 10 ms, so it can be made while playing.
+- **TRIMFX > ROUTING:** the routing preset (CHAIN, PER EFFECT, PARALLEL); the full routing is on
+  **MASTER > ROUTE** (A), below.
 
 Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
 dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;
 `TFX_TUNE`, `TFX_DRIVER` and `TFX_BUFFER` in `launch.sh` still win. SETUP's **AUDIO** row shows the
 output and buffer, and the lines under SETUP still show the hardware and the counters.
+
+**The ROUTING page** (A on **MASTER > ROUTE**) says what each module hears and where it goes, on a
+multichannel interface (a MixPre-6's six inputs, say). Kept in `routing.txt`, for the device, not the preset.
+The modules are listed in signal order (TONE, then ORDER's three), each with three rows:
+- **IN:** **FROM** the module before it (the first: the main input), as the chain always has; **MAIN IN**, the
+  pair chosen on the audio pop-up (IN CH); an input pair (**IN 1-2** .. **7-8**); or one input channel
+  (**IN 1** .. **IN 8**).
+- **MONO IN** (for a one-channel input): **STEREO OUT (MISO)**, the default: the one channel feeds both sides
+  and the module's stereo comes out; or **MONO OUT**: its output summed back to mono.
+- **OUT:** **ON TO** the next module (it says **MAIN OUT** when the next one takes an input of its own, and
+  after the last); **MAIN OUT**, into the main mix, MASTER, out on the audio pop-up's OUT CH pair; an output
+  pair; or one output channel (both sides summed). A module out on its own has MASTER's IN, OUT, DRY and
+  safety limiter of its own.
+
+**PRESET** sets them all: **CHAIN** (the default: the four in a chain, with ROUTE's SERIES / SEND), **PER
+EFFECT** (each module its own insert, side by side: TONE in and out on 1-2, MOD 3-4, DELAY 5-6, REVERB 7-8),
+**PARALLEL** (each module from the main input, into the main mix). Anything else shows as CUSTOM. A module
+that's off passes what it hears straight on. An input the interface hasn't is silence (**NOT ON THIS
+INTERFACE**); an output it hasn't goes into the main mix (**NOT HERE: INTO MAIN**). SERIES / SEND applies to the
+CHAIN preset only; elsewhere it's SERIES. Away from CHAIN, each pedal shows its own **IN** and **OUT** meters
+under its name (as MASTER's). A change dips the sound for 10 ms, so it can be made while playing.
 
 The top bar says **AUDIO DROPOUT** for 3 s whenever the input ran dry or skipped, or the output was
 late.
