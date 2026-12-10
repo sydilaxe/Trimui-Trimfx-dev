@@ -12,7 +12,7 @@ USB in -> TONE -> MOD -> DELAY -> REVERB -> USB out
                                      reverse...)
 ```
 
-**Latest release:** [v0.3.1](../../releases/tag/v0.3.1) · [all releases](../../releases)
+**Latest release:** [v0.6.0](../../releases/tag/v0.6.0) · [all releases](../../releases)
 
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)
 
