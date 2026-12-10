@@ -120,11 +120,26 @@ unsigned engine_audio_clears(const Engine *e);
 void engine_reset(Engine *e);
 /* n frames of interleaved stereo in, out (may be the same) */
 void engine_process(Engine *e, const Patch *p, const float *in, float *out, int n);
-/* PER EFFECT (a multichannel interface): the four modules side by side, each its own insert, not a chain.
- * Module m hears in[m] and makes out[m], n frames of interleaved stereo each; in[m] NULL: silence, out[m]
- * NULL: made and thrown away (the module still runs, so a tail rings out and nothing jumps when its pair
- * comes back). MASTER's IN, OUT, DRY and the safety limiter work on each lane; ORDER and ROUTE don't apply.
- * A bypassed module passes its input on, as in the chain */
+/* Routing (a multichannel interface): the modules in ORDER (TONE first). Each hears the module before it
+ * (from_prev; the first, the main input) or an input of its own (in[m]), and goes on to the next (EDEST_NEXT:
+ * only if the next takes it, else into the main mix; the last, into the main mix), into the main mix
+ * (EDEST_MAIN) or out on its own (EDEST_OWN: out[m]; NULL, the interface hasn't it: into the main mix).
+ * mono_out: its output summed to mono (a mono input feeds both sides: MISO, stereo out, by default).
+ * MASTER's IN, OUT, DRY and the safety limiter work on the main lane and on each module's own; a bypassed
+ * module passes its input on. ROUTE (SEND) applies to the plain chain only (engine_process). All buffers
+ * interleaved stereo, n frames; NULL in: silence; NULL main_out: made and thrown away */
+enum { EDEST_NEXT, EDEST_MAIN, EDEST_OWN };
+typedef struct {
+    int from_prev[NMOD];
+    int dest[NMOD];
+    int mono_out[NMOD];
+} EngRoute;
+void eng_route_chain(EngRoute *rt);          /* every module from the one before, on to the next: the chain */
+void eng_route_split(EngRoute *rt);          /* every module from its own input, out on its own: PER EFFECT */
+int eng_route_is_chain(const EngRoute *rt);
+void engine_process_routed(Engine *e, const Patch *p, const EngRoute *rt, const float *main_in, float *main_out,
+                           const float *const in[NMOD], float *const out[NMOD], int n);
+/* PER EFFECT: the four side by side (eng_route_split), with no main input or output */
 void engine_process_split(Engine *e, const Patch *p, const float *const in[NMOD], float *const out[NMOD], int n);
 
 typedef struct {
@@ -132,8 +147,7 @@ typedef struct {
     float mod_pk[NMOD];            /* each module's output */
     float gr_db;                   /* TONE's gain reduction */
     int algo_now[NMOD];
-    /* each lane's input and output, linear, the louder side: PER EFFECT's four (lane m is module m's);
-     * in the chain, lane 0 alone */
+    /* each module's input and output under routing (engine_process_routed), linear, the louder side */
     float lane_in_pk[NMOD], lane_out_pk[NMOD];
 } EngMeters;
 /* read (and reset) the meters: from the UI thread, lock-free (approximate) */

@@ -107,6 +107,9 @@ update-test: build/trimfx_update
 wavs: build/bench_engine
 	@mkdir -p build/wavs
 	build/bench_engine -w build/wavs
+navtest: build/desktop/$(APP)
+	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy TFX_NAVTEST=1 TFX_DIR=build build/desktop/$(APP)
+
 shots: build/desktop/$(APP)
 	@mkdir -p build/shots
 	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy TFX_SHOT=build/shots/trimfx TFX_DIR=build build/desktop/$(APP)
@@ -146,4 +149,4 @@ version:
 	@echo $(VERSION)
 clean:
 	rm -rf build
-.PHONY: all desktop test update-test wavs shots package install version clean
+.PHONY: all desktop test navtest update-test wavs shots package install version clean
