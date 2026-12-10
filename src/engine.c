@@ -55,6 +55,7 @@ struct Engine {
     int route;          /* the ROUTE running */
     float rdip;         /* the effects' level around a ROUTE change: 1 .. 0 */
     float in_pk[2], out_pk[2];
+    float lane_in_pk[NMOD], lane_out_pk[NMOD];
     float lg_in, lg_pre, lg_lim_min; /* the log's (engine_levels) */
     unsigned lg_hits;
     int fresh;
@@ -478,6 +479,7 @@ static void lane_in(Engine *e, Lane *L, const Patch *p, const float *in, float *
         if (a > e->in_pk[0]) e->in_pk[0] = a;
         if (b > e->in_pk[1]) e->in_pk[1] = b;
         if (fmaxf(a, b) > e->lg_in) e->lg_in = fmaxf(a, b);
+        if (fmaxf(a, b) > e->lane_in_pk[L - e->ln]) e->lane_in_pk[L - e->ln] = fmaxf(a, b);
     }
 }
 
@@ -524,6 +526,7 @@ static void lane_out(Engine *e, Lane *L, const Patch *p, const float *il, const 
         if (out) out[2 * i] = a, out[2 * i + 1] = b;
         if (fabsf(a) > e->out_pk[0]) e->out_pk[0] = fabsf(a);
         if (fabsf(b) > e->out_pk[1]) e->out_pk[1] = fabsf(b);
+        if (fmaxf(fabsf(a), fabsf(b)) > e->lane_out_pk[L - e->ln]) e->lane_out_pk[L - e->ln] = fmaxf(fabsf(a), fabsf(b));
     }
 }
 
@@ -615,6 +618,8 @@ void engine_meters(Engine *e, EngMeters *m)
     }
     for (int k = 0; k < NMOD; k++) {
         m->mod_pk[k] = e->s[k].pk; e->s[k].pk = 0.f;
+        m->lane_in_pk[k] = e->lane_in_pk[k]; e->lane_in_pk[k] = 0.f;
+        m->lane_out_pk[k] = e->lane_out_pk[k]; e->lane_out_pk[k] = 0.f;
         m->algo_now[k] = e->s[k].cur;
     }
     m->gr_db = tone_gr_db(&e->tone);

@@ -397,11 +397,16 @@ int main(int argc, char **argv)
         for (int m = 0; m < NMOD; m++)
             if (m != M_DELAY) memset(li[m], 0, sizeof(float) * 2 * SR);
         engine_reset(e);
+        EngMeters mt;
+        engine_meters(e, &mt); /* (read and cleared: the meters count from here) */
         float *nul[NMOD] = {lo[0], lo[1], lo[2], NULL}; /* REVERB's lane has no pair: made and thrown away */
         engine_process_split(e, &p, (const float *const *)li, nul, SR);
         CHECK(rms(lo[M_DELAY], SR) > 0.005f, "PER EFFECT: DELAY's lane sounds (rms %.4f)", rms(lo[M_DELAY], SR));
         CHECK(rms(lo[M_TONE], SR) < 1e-5f && rms(lo[M_MOD], SR) < 1e-5f, "PER EFFECT: the other lanes stay silent (%.2e, %.2e)",
               rms(lo[M_TONE], SR), rms(lo[M_MOD], SR));
+        engine_meters(e, &mt);
+        CHECK(mt.lane_in_pk[M_DELAY] > 0.04f && mt.lane_out_pk[M_DELAY] > 0.01f && mt.lane_in_pk[M_TONE] == 0.f && mt.lane_out_pk[M_MOD] < 1e-4f,
+              "PER EFFECT meters: DELAY's lane in %.3f out %.3f, the others quiet", mt.lane_in_pk[M_DELAY], mt.lane_out_pk[M_DELAY]);
         /* back to the chain: no NaN, still sounds */
         for (int i = 0; i < 2 * SR; i++) li[0][i] = 0.05f * sinf(6.2831853f * 220.f * (float)(i / 2) / SR);
         engine_process(e, &p, li[0], lo[0], SR);

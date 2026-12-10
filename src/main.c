@@ -94,6 +94,7 @@ enum { MC_CHAIN, MC_PER_EFFECT, NMC };
 static const char *const MC_N[NMC] = {"CHAIN", "PER EFFECT"};
 static atomic_int mc_mode;                 /* the setting: the audio thread follows it */
 static atomic_int mc_in_pair, mc_out_pair; /* CHAIN: the pairs chosen in the audio pop-up (from ua_status) */
+static int mc_tour_ch = -1;                /* the screenshot tour: an interface's channel count, both ways */
 
 /* channel c (from 0) of an interleaved block of ch channels, as stereo: a pair, a mono channel to both
  * sides, or nothing (0) */
@@ -311,7 +312,7 @@ static int taps;
 static Uint32 last_change, saved_at;
 static int dirty;
 static EngMeters meters;
-static float vu_in[2], vu_out[2], vu_mod[NMOD];
+static float vu_in[2], vu_out[2], vu_mod[NMOD], vu_lane_in[NMOD], vu_lane_out[NMOD];
 static int factory_pick = 0;
 static int is_pro;
 
@@ -592,6 +593,7 @@ static void mc_lane_value(char *b, int n, void *ud)
     UaStatus st;
     ua_status(&st);
     int ich = st.in_name[0] ? st.in_ch : 0, och = st.out_name[0] ? st.out_ch : 0;
+    if (mc_tour_ch >= 0) ich = och = mc_tour_ch;
     if (c >= och) { snprintf(b, n, "BYPASSED: NOT ON THIS INTERFACE"); return; }
     char i[24], o[24];
     if (c + 1 < ich) snprintf(i, sizeof i, "IN %d-%d", c + 1, c + 2);
@@ -1666,6 +1668,28 @@ static void pedal(int x, int m, int pass)
     int a = ms->algo, on = !ms->bypass, focused = col == m && !overlay, s = sel[m];
     int y = PED_Y;
     if (pass) {
+        if (atomic_load(&mc_mode) == MC_PER_EFFECT) {
+            /* PER EFFECT: the module's own insert, its input and its output, under the name (as MASTER's IN / OUT),
+             * green / amber / red; a module with no output pair on this interface says so */
+            UaStatus st;
+            ua_status(&st);
+            if (2 * m >= (mc_tour_ch >= 0 ? mc_tour_ch : st.out_name[0] ? st.out_ch : 0))
+                stamp_c(x + PED_W / 2, y + 36, "NOT ON THIS INTERFACE", 0, 0);
+            else
+                for (int k = 0; k < 2; k++) {
+                    float lv = k ? vu_lane_out[m] : vu_lane_in[m], db = lin2db(lv + 1e-9f);
+                    int seg = 16, lit = (int)(clampf((db + 48.f) / 48.f, 0.f, 1.f) * seg + 0.5f);
+                    int my = y + 32 + k * 15, bx = x + 50, bw = PED_W - 50 - 14;
+                    float sw = (float)bw / seg;
+                    stamp(x + 14, my - 9, k ? "OUT" : "IN", 0, 0);
+                    gfx_fill(bx - 2, my - 2, bw + 4, 10, 0x101114);
+                    for (int g = 0; g < seg; g++) {
+                        float sdb = -48.f + 48.f * (g + 1) / seg;
+                        uint32_t on = sdb > -3.f ? 0xff3a2a : sdb > -12.f ? 0xffb020 : 0x3ad06a;
+                        gfx_fill(bx + (int)(g * sw), my, (int)sw - 1, 6, g < lit ? on : gfx_mix(0x101114, on, 0.18f));
+                    }
+                }
+        }
         /* the level, a thin bar under the readout */
         float t = clampf((lin2db(vu_mod[m] + 1e-9f) + 48.f) / 48.f, 0.f, 1.f);
         gfx_fill(x + 30, y + 598, PED_W - 60, 3, 0x7a7c80);
@@ -2368,6 +2392,23 @@ static void tour(const char *path)
         shot(path, S[i].tag);
     }
     overlay = OV_NONE;
+    /* MULTICHANNEL PER EFFECT on a 6-channel interface: three inserts metering, REVERB not on it */
+    atomic_store(&mc_mode, MC_PER_EFFECT);
+    mc_tour_ch = 6;
+    for (int m = 0; m < NMOD; m++) vu_lane_in[m] = 0.08f + 0.15f * m, vu_lane_out[m] = 0.12f + 0.25f * m;
+    set_col(COL_DELAY);
+    sel[col] = R_K1;
+    build_live(0.f);
+    draw();
+    shot(path, "board_per_effect");
+    mc_rows();
+    uap_open(1);
+    draw();
+    shot(path, "audio_per_effect");
+    uap_open(0);
+    atomic_store(&mc_mode, MC_CHAIN);
+    mc_rows();
+    mc_tour_ch = -1;
     midimap_default();
     set_col(COL_MOD);
     sel[col] = R_K2;
@@ -2592,7 +2633,11 @@ int main(int argc, char **argv)
             vu_in[c] = fmaxf(meters.in_pk[c], vu_in[c] * 0.85f);
             vu_out[c] = fmaxf(meters.out_pk[c], vu_out[c] * 0.85f);
         }
-        for (int m = 0; m < NMOD; m++) vu_mod[m] = fmaxf(meters.mod_pk[m], vu_mod[m] * 0.85f);
+        for (int m = 0; m < NMOD; m++) {
+            vu_mod[m] = fmaxf(meters.mod_pk[m], vu_mod[m] * 0.85f);
+            vu_lane_in[m] = fmaxf(meters.lane_in_pk[m], vu_lane_in[m] * 0.85f);
+            vu_lane_out[m] = fmaxf(meters.lane_out_pk[m], vu_lane_out[m] * 0.85f);
+        }
 
         if (leds) {
             led_model();

@@ -112,6 +112,9 @@ typedef struct {
     float mod_pk[NMOD];            /* each module's output */
     float gr_db;                   /* TONE's gain reduction */
     int algo_now[NMOD];
+    /* each lane's input and output, linear, the louder side: PER EFFECT's four (lane m is module m's);
+     * in the chain, lane 0 alone */
+    float lane_in_pk[NMOD], lane_out_pk[NMOD];
 } EngMeters;
 /* read (and reset) the meters: from the UI thread, lock-free (approximate) */
 void engine_meters(Engine *e, EngMeters *m);

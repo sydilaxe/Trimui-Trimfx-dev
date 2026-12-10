@@ -408,6 +408,8 @@ Y / X) change it, A runs it, B or MENU closes it:
     the modules use the pairs there are: a module with no output pair is bypassed, and its row on the
     pop-up says **BYPASSED: NOT ON THIS INTERFACE**; one with no input pair hears silence (**NO INPUT**).
     A mono channel at the end of an odd count feeds both sides and takes both sides summed.
+    Each pedal then shows its own **IN** and **OUT** meters under its name (as MASTER's), or **NOT ON THIS
+    INTERFACE** for a module with no output pair.
   The change dips the sound for 10 ms, so it can be made while playing.
 
 Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
