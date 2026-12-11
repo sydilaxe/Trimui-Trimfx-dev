@@ -18,6 +18,7 @@
 #include "mclock.h"   /* the musical clock: MIDI clock and the link, in and out, on one timeline */
 #include "mclockio.h" /* the musical clock wired to the MIDI ports and the link: one call, both ways */
 #include "midi.h"     /* USB MIDI: the devices, a reader thread, clock out, raw tap, SysEx hook */
+#include "padnav.h"   /* the control scheme every app shares: d-pad moves, X/B change, hold L2 fine, Y dice */
 #include "perflog.h"  /* the performance log: STAT, PROC, JUMP, HINT, END */
 #include "blocktime.h" /* the time an audio block stands for: events on their own frame */
 #include "rtsys.h"    /* the system around the audio: memory locked, no deep idle, USB awake, its interrupt placed */
