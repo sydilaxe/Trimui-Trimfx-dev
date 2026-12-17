@@ -1,6 +1,7 @@
 /* Performance log: see perflog.h. From brickio: change it here, not in an app's copy. */
 #define _GNU_SOURCE
 #include "perflog.h"
+#include "plat.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -123,9 +124,9 @@ static long temperature(void)
 
 static void system_line(void)
 {
-    int muos = access("/opt/muos", F_OK) == 0;
+    Plat plat = plat_get();
     char board[64], gov[32], model[64] = "";
-    read_line("/opt/muos/device/config/board/name", board, sizeof board);
+    plat_board(plat, board, sizeof board);
     read_line(CPU "cpu0/cpufreq/scaling_governor", gov, sizeof gov);
     const char *m = getenv("TRIMUI_MODEL");
     if (m)
@@ -139,13 +140,13 @@ static void system_line(void)
     if (temperature() >= 0)
         snprintf(temp, sizeof temp, "%ld C", temperature());
     perf_log("SYS", "%s%s%s%s, build %s, %ld cores, governor %s, %s, memory %ld MB (%ld free), %s",
-             muos ? "MustardOS" : "TrimUI OS", board[0] ? ", board " : "", board, model,
+             plat_name(plat), board[0] ? ", board " : "", board, model,
              build_name ? build_name : "brick + brickpro", sysconf(_SC_NPROCESSORS_ONLN), gov[0] ? gov : "?", clock,
              pages > 0 ? pages * (psz / 1024) / 1024 : -1, avail > 0 ? avail * (psz / 1024) / 1024 : -1, temp);
     /* the Brick build on a Brick Pro has no sticks (and the other way round, the
-     * sticks' axes are read as nothing): MustardOS names the board */
-    if (build_name && board[0]) {
-        int pro = strstr(board, "brick-pro") != NULL || strstr(board, "brickpro") != NULL;
+     * sticks' axes are read as nothing): MustardOS names the board, NextUI's DEVICE does */
+    if (build_name && board[0] && plat_is_pro(board) >= 0) {
+        int pro = plat_is_pro(board);
         if (pro != !strcmp(build_name, "brickpro"))
             perf_log("HINT", "this is the %s build on a %s: install the %s package", build_name,
                      pro ? "Brick Pro" : "Brick", pro ? "brickpro" : "brick");

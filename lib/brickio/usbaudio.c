@@ -27,6 +27,10 @@
 #include "blocktime.h"
 #include "uadev.h"
 #include "uaclock.h"
+#include "midi.h"
+
+/* (midi.c may not be linked into an app: then the USB MIDI row does nothing) */
+__attribute__((weak)) void midi_ignore(const char *key, int on);
 
 static int rate_hz = 48000; /* UaConfig.rate, or the interface's own (rate_device) */
 static int rate_device;     /* UA_RATE_DEVICE: chosen for each interface as it opens */
@@ -179,7 +183,7 @@ void ua_settings(const char *path)
 /* an interface's own choices (0.7), by its USB identity: the driver ("driver@0926:0206=new" or "=builtin", over the
  * general one) and a USB configuration ("usbconfig@0926:0206=2"); written by the Probe, or by hand */
 #define NDEVSET 8
-static struct { char key[24]; int driver; int usbcfg; char clock[64]; } devset[NDEVSET]; /* driver: -1 the general one; clock:
+static struct { char key[24]; int driver; int usbcfg; char clock[64]; int midi; } devset[NDEVSET]; /* driver: -1 the general one; clock:
                                                                                           * its clock source (uaclock.h; "": as it is) */
 
 static int devset_slot(const char *key, int make)
@@ -189,7 +193,7 @@ static int devset_slot(const char *key, int make)
     for (int i = 0; i < NDEVSET; i++)
         if (!devset[i].key[0]) {
             snprintf(devset[i].key, sizeof devset[i].key, "%s", key);
-            devset[i].driver = -1, devset[i].usbcfg = 0, devset[i].clock[0] = 0;
+            devset[i].driver = -1, devset[i].usbcfg = 0, devset[i].clock[0] = 0, devset[i].midi = -1;
             return i;
         }
     return -1;
@@ -204,6 +208,11 @@ static void pick_choice(const char *key, const char *v)
         devset[k].driver = !strcmp(v, "builtin") || !strcmp(v, "built-in") ? 0 : !strcmp(v, "new") ? 1 : -1;
     else if (!strncmp(key, "usbconfig@", 10) && key[10] && (k = devset_slot(key + 10, 1)) >= 0) devset[k].usbcfg = atoi(v) > 0 ? atoi(v) : 0;
     else if (!strncmp(key, "clock@", 6) && key[6] && (k = devset_slot(key + 6, 1)) >= 0) snprintf(devset[k].clock, sizeof devset[k].clock, "%s", v);
+    else if (!strncmp(key, "midi@", 5) && key[5] && (k = devset_slot(key + 5, 1)) >= 0) {
+        /* (0.7.5) midi@368e:0018=off: its USB MIDI left alone (midi.h: midi_ignore) */
+        devset[k].midi = !strcmp(v, "off") || !strcmp(v, "0") ? 0 : 1;
+        if (midi_ignore) midi_ignore(devset[k].key, !devset[k].midi);
+    }
 }
 
 /* interfaces known from the Probe's reports (0.7.2): where AUTO starts on the direct path (at 48 kHz; twice that at
@@ -302,16 +311,27 @@ static void driver_for(const char *app)
     snprintf(envn, sizeof envn, "%s_DRIVER", app);
     const char *e = getenv(envn);
     driver_env = e && *e;
-    if (e && (!strcmp(e, "builtin") || !strcmp(e, "built-in") || !strcmp(e, "0"))) return; /* (the environment wins over every choice) */
+    /* the newer driver keeps the interfaces it took until they're unplugged or the Brick restarts: an app (or
+     * the Probe) that ran with it before leaves them there. The built-in one chosen now: given back first */
+    if (e && (!strcmp(e, "builtin") || !strcmp(e, "built-in") || !strcmp(e, "0"))) { /* (the environment wins over every choice) */
+        kd_filter(NULL), kd_give_back();
+        return;
+    }
     driver_general = driver_env || set_driver != 0;
     int any = driver_general;
     for (int i = 0; i < NDEVSET && !any; i++) any = devset[i].key[0] && devset[i].driver == 1;
-    if (!any) return; /* the built-in one, chosen in the pop-up, and no interface wants the newer one */
+    if (!any) { /* the built-in one, chosen in the pop-up, and no interface wants the newer one */
+        kd_filter(NULL), kd_give_back();
+        return;
+    }
     kd_filter(driver_env ? NULL : want_new_driver); /* (each interface as chosen for it; the environment: all) */
-    if (!kd_guard(e && !strcmp(e, "bk"))) return;
+    if (!kd_guard(e && !strcmp(e, "bk"))) { /* (turned off by the safety net: the built-in driver, for all) */
+        kd_filter(NULL), kd_give_back();
+        return;
+    }
     snprintf(envn, sizeof envn, "%s_DRIVER_KO", app);
     const char *ko = getenv(envn);
-    if (kd_load(ko && *ko ? ko : NULL) == 0) kdrv_on = 1, kd_take();
+    if (kd_load(ko && *ko ? ko : NULL) == 0) kdrv_on = 1, kd_give_back(), kd_take(); /* (an interface set to the built-in one, back first) */
     else kd_guard_clear(); /* nothing loaded: nothing to guard */
 }
 
@@ -1265,6 +1285,7 @@ static void save(void)
         if (devset[i].driver >= 0) fprintf(f, "driver@%s=%s\n", devset[i].key, devset[i].driver ? "new" : "builtin");
         if (devset[i].usbcfg > 0) fprintf(f, "usbconfig@%s=%d\n", devset[i].key, devset[i].usbcfg);
         if (devset[i].clock[0]) fprintf(f, "clock@%s=%s\n", devset[i].key, devset[i].clock);
+        if (devset[i].midi == 0) fprintf(f, "midi@%s=off\n", devset[i].key);
     }
     fclose(f);
     rename(tmp, cfg.settings);
@@ -1287,7 +1308,7 @@ static void load(void)
         else if (!strcmp(line, "out_pair")) out_pair_want = atoi(v) & (MAXCH / 2 - 1);
         else if (!strcmp(line, "buffer")) buf_user = atoi(v);
         else if (!strcmp(line, "tune") || !strcmp(line, "driver") || !strncmp(line, "driver@", 7) || !strncmp(line, "usbconfig@", 10) ||
-                 !strncmp(line, "clock@", 6))
+                 !strncmp(line, "clock@", 6) || !strncmp(line, "midi@", 5))
             pick_choice(line, v);
         else if (!strncmp(line, "periods3@", 9) && valid_buffer(atoi(v)))
             snprintf(dx_more, sizeof dx_more, "%s", line + 9), dx_more_frames = atoi(v);
@@ -1806,6 +1827,32 @@ int ua_clock(char *name, int n, int *valid)
     if (name && n) snprintf(name, (size_t)n, "%s", clk.name);
     if (valid) *valid = clk.valid;
     return clk.n;
+}
+
+/* (0.7.5) the output interface's USB MIDI: -1 it has none (or isn't USB), 0 left alone (midi@<key>=off), 1 used */
+int ua_usb_midi(void)
+{
+    if (!started || !(out_dev || duplex_on)) return -1;
+    int usb, card = card_of(out_name, &usb);
+    char key[24] = "", p[64];
+    if (card < 0 || !usb || !uad_key(card, key, sizeof key)) return -1;
+    snprintf(p, sizeof p, "/dev/snd/midiC%dD0", card);
+    if (access(p, F_OK) != 0) return -1;
+    int k = devset_slot(key, 0);
+    return k >= 0 && devset[k].midi == 0 ? 0 : 1;
+}
+
+void ua_set_usb_midi(int on)
+{
+    int usb, card = card_of(out_name, &usb);
+    char key[24] = "";
+    if (card < 0 || !usb || !uad_key(card, key, sizeof key)) return;
+    int k = devset_slot(key, 1);
+    if (k < 0) return;
+    devset[k].midi = on ? 1 : 0;
+    if (midi_ignore) midi_ignore(key, !on);
+    lg("AUDIO", "midi: %s's USB MIDI %s (midi@%s, the pop-up)", key, on ? "used" : "left alone: other MIDI interfaces still work", key);
+    save();
 }
 
 void ua_cycle_clock(int dir)

@@ -64,6 +64,12 @@ const char *midi_name(void);
  * 0 if there is no such port */
 int midi_port_name(int dev, char *out, int n);
 void midi_stop(void);
+/* (0.7.5) leave a USB interface's MIDI alone (on 1), by its identity ("368e:0018"), or take it again (0): its ports
+ * are let go of at once and not opened while it's left alone. For an interface whose MIDI on the same USB link stalls
+ * the audio (the bluebox on the Brick: 60-80 ms stalls whenever its MIDI port is open). usbaudio.c sets it from
+ * midi@<vendor:product>=off in audio.txt and the pop-up's USB MIDI row. Any time, before or after midi_start */
+void midi_ignore(const char *key, int on);
+int midi_ignored(const char *key);
 #define midi_close midi_stop /* the older name (TrimFX) */
 
 /* ---------------------------------------------------------------- for an app with its own MIDI code

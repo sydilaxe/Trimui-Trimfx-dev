@@ -2,6 +2,7 @@
 /* The audio mode (part of brickio): see tune.h */
 #define _GNU_SOURCE
 #include "tune.h"
+#include "plat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,11 +17,11 @@
 #include <unistd.h>
 
 #define MAXSAVED 256
-#define NETSCRIPT "/opt/muos/script/init/async/S02network.sh"
 
 static struct { char path[192]; char was[64]; } saved[MAXSAVED];
 static int nsaved;
 static char root[128], note[400];
+static const char *netscript = PLAT_MUOS_NETSCRIPT; /* the firmware's Wi-Fi script (plat.h), chosen at tune_start */
 static int wifi_stop;  /* the keeper may stop Wi-Fi, and starts it again at the end if it did */
 static int wifi_later; /* ... only when the app asks (tune_wifi) */
 static int keep_fd = -1;
@@ -180,11 +181,11 @@ static int wifi_up(void)
     return up;
 }
 
-/* MustardOS's network script, waited for */
+/* the firmware's Wi-Fi script (MustardOS's network script, or the stock /etc/wifi/wifi_init.sh on NextUI), waited for */
 static void net(const char *what)
 {
     char p[192];
-    at(p, sizeof p, NETSCRIPT);
+    at(p, sizeof p, netscript);
     pid_t k = fork();
     if (k == 0) {
         execl("/bin/sh", "sh", p, what, (char *)NULL);
@@ -262,6 +263,8 @@ int tune_start(const TuneConfig *c)
         return -1;
     }
     nsaved = 0, wifi_stop = 0, wifi_later = c->wifi_later;
+    Plat plat = plat_at(root);
+    netscript = plat_netscript(plat);
     int pol;
     int gov = each("/sys/devices/system/cpu/cpufreq/policy*/scaling_governor", "performance", &pol);
     if (!pol) gov = each("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor", "performance", &pol);
@@ -269,11 +272,11 @@ int tune_start(const TuneConfig *c)
     irqs(c, &moved);
     char p[192];
     struct stat st;
-    at(p, sizeof p, NETSCRIPT);
+    at(p, sizeof p, netscript);
     const char *wifi = "Wi-Fi kept (the app asked)";
     if (!c->keep_wifi) {
         if (!wifi_up()) wifi = "Wi-Fi was off";
-        else if (stat(p, &st) != 0) wifi = "Wi-Fi left on (no MustardOS network script)";
+        else if (stat(p, &st) != 0) wifi = plat == PLAT_MUSTARDOS ? "Wi-Fi left on (no MustardOS network script)" : "Wi-Fi left on (no /etc/wifi/wifi_init.sh)";
         else wifi_stop = 1, wifi = wifi_later ? "Wi-Fi off once the app's done with the network" : "Wi-Fi off until the app ends";
     }
     int pfd[2];
