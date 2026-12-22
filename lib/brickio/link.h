@@ -30,6 +30,9 @@ void link_follow_stop(void);
 /* before link_follow_start: the follower's reader's real-time priority (SCHED_FIFO prio; 70 by default;
  * 0: as other threads), so the leader's bytes are stamped as they arrive (see midi_set_priority) */
 void link_follow_priority(int prio);
+/* after link_follow_stop (the port lent to the iPad, uaipad.h): set up again as the last link_follow_start
+ * asked; 1 set up (or still), 0 not (never started, or the port refused). New in 0.7.5 */
+int link_follow_resume(void);
 /* 0 not set up, 1 waiting for a leader, 2 a leader sending (in the last 2 s) */
 int link_follow_state(void);
 

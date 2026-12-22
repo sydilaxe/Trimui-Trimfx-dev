@@ -28,9 +28,16 @@
 #include "uadev.h"
 #include "uaclock.h"
 #include "midi.h"
+#include "uaipad.h"
+#include "link.h"
+#include "plat.h"
 
 /* (midi.c may not be linked into an app: then the USB MIDI row does nothing) */
 __attribute__((weak)) void midi_ignore(const char *key, int on);
+/* the clock link (link.c), lent to the iPad and back (uaipad.h); an app without link.c has none */
+__attribute__((weak)) int link_follow_state(void);
+__attribute__((weak)) void link_follow_stop(void);
+__attribute__((weak)) int link_follow_resume(void);
 
 static int rate_hz = 48000; /* UaConfig.rate, or the interface's own (rate_device) */
 static int rate_device;     /* UA_RATE_DEVICE: chosen for each interface as it opens */
@@ -612,6 +619,37 @@ static void lt_mc(const float *in, int ich, float *out, int och, int frames)
     }
 }
 
+/* ---------------------------------------------------------------- the iPad (uaipad.h)
+ * RECORD: the app's output (its chosen pair of every channel), copied to the iPad before the speaker guard, so
+ * a Brick with no interface (the internal speaker kept quiet) still records into the iPad.
+ * SAMPLE: the iPad's stereo in place of the input's chosen pair (no input: two channels of it) */
+static int ipad_mode, ipad_took_link, ipad_avail = -1; /* (the pop-up's IPAD USB row: ua_set_ipad) */
+static void ipad_out_mc(const float *dev, int ch, int frames, uint64_t t)
+{
+    if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) != UI_RECORD || ch <= 0) return;
+    static float st[MAXFR * 2];
+    int a = atomic_load_explicit(&out_pair, memory_order_relaxed) * 2;
+    if (a + 1 >= ch) a = 0;
+    for (int i = 0; i < frames; i++)
+        st[2 * i] = dev[i * ch + a], st[2 * i + 1] = ch > 1 ? dev[i * ch + a + 1] : dev[i * ch + a];
+    ui_out(st, frames, t);
+}
+static int ipad_in_mc(float *in, int *ich, int frames, uint64_t t, int on)
+{
+    if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) != UI_SAMPLE) return on;
+    static float st[MAXFR * 2];
+    int got = ui_in(st, frames, t, on), c = *ich;
+    if (c < 2) { /* no input (or mono): the iPad's two channels are the input */
+        memcpy(in, st, sizeof(float) * 2 * (size_t)frames);
+        *ich = 2;
+        return got;
+    }
+    int a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2;
+    if (a + 1 >= c) a = 0;
+    for (int i = 0; i < frames; i++) in[i * c + a] = st[2 * i], in[i * c + a + 1] = st[2 * i + 1];
+    return got;
+}
+
 static void out_cb(void *ud, Uint8 *stream, int len)
 {
     (void)ud;
@@ -633,21 +671,25 @@ static void out_cb(void *ud, Uint8 *stream, int len)
     if (cfg.process_mc) { /* every channel: the ring holds the input's (up to 8), the output takes the app's */
         int ich = live ? ar_channels(&ring) : 0;
         int on = live ? ar_pull(&ring, mc_in, frames, atomic_load_explicit(&in_block, memory_order_relaxed), t) : 0;
+        on = ipad_in_mc(mc_in, &ich, frames, t, on);
         bt_update(&btime, t, frames, RATE);
         memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)ch);
         cfg.process_mc(mc_in, ich, mc_out, ch, frames, on, cfg.ud);
         lt_mc(mc_in, ich, mc_out, ch, frames);
         memset(stream, 0, (size_t)len);
         emit_mc(mc_out, (float *)stream, (size_t)frames * (size_t)ch);
+        ipad_out_mc(mc_out, ch, frames, t);
         return;
     }
     int on = live ? ar_pull(&ring, in, frames, atomic_load_explicit(&in_block, memory_order_relaxed), t) : 0;
     if (!live) memset(in, 0, sizeof(float) * 2 * (size_t)frames);
+    on = ui_in(in, frames, t, on); /* (SAMPLE: the iPad's, in place of the interface's) */
     bt_update(&btime, t, frames, RATE);
     cfg.process(in, out, frames, on, cfg.ud);
     lt_step(in, out, frames);
     memset(stream, 0, (size_t)len);
     emit(out, (float *)stream, frames, ch, pair);
+    ui_out(out, frames, t); /* (RECORD: the app's output, to the iPad too) */
 }
 
 /* DUPLEX, each period (duplex.c's thread): the input's pair straight in, the effects, out. No ring:
@@ -669,11 +711,18 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
         for (size_t i = 0, n = (size_t)frames * (size_t)ich; i < n; i++)
             if (fabsf(cap[i]) >= 0.9999f) clips++;
         if (clips) atomic_fetch_add_explicit(&ring.clips, (unsigned)clips, memory_order_relaxed);
+        int on = ich > 0;
+        if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) == UI_SAMPLE) { /* the iPad's in place of a pair */
+            if (ich > 0) memcpy(mc_in, cap, sizeof(float) * (size_t)frames * (size_t)ich);
+            on = ipad_in_mc(mc_in, &ich, frames, woke, on);
+            cap = mc_in;
+        }
         bt_update(&btime, woke, frames, RATE);
         memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)och);
-        cfg.process_mc(cap, ich, mc_out, och, frames, ich > 0, cfg.ud);
+        cfg.process_mc(cap, ich, mc_out, och, frames, on, cfg.ud);
         lt_mc(cap, ich, mc_out, och, frames);
         emit_mc(mc_out, play, (size_t)frames * (size_t)och);
+        ipad_out_mc(mc_out, och, frames, woke);
         return;
     }
     if (b >= ch) a = 0, b = ch > 1 ? 1 : 0; /* a pair the interface hasn't: the first; mono: both */
@@ -686,12 +735,14 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
         in[2 * i] = x, in[2 * i + 1] = y;
     }
     if (clips) atomic_fetch_add_explicit(&ring.clips, (unsigned)clips, memory_order_relaxed);
+    int on = ui_in(in, frames, woke, ch > 0); /* (SAMPLE: the iPad's, in place of the interface's) */
     bt_update(&btime, woke, frames, RATE);
-    cfg.process(in, out, frames, ch > 0, cfg.ud);
+    cfg.process(in, out, frames, on, cfg.ud);
     lt_step(in, out, frames);
     int och = atomic_load_explicit(&out_ch, memory_order_relaxed);
     memset(play, 0, sizeof(float) * (size_t)frames * (size_t)och);
     emit(out, play, frames, och, atomic_load_explicit(&out_pair, memory_order_relaxed));
+    ui_out(out, frames, woke); /* (RECORD: the app's output, to the iPad too) */
 }
 
 /* ---------------------------------------------------------------- the kernel's view */
@@ -1670,6 +1721,7 @@ void ua_stop(void)
     rts_irq_restore(&irq_saved), restore_pm(), tuned_card = -1;
     rts_noidle_close(&noidle_fd);
     started = 0;
+    if (ipad_mode) ua_set_ipad(UI_OFF); /* (the port back as it was, for the next app) */
     tune_stop(); /* (and if the app never gets here, the keeper puts it back as it ends) */
     pwf_give_back(); /* (PipeWire has the interface back: the system's sound as it was) */
 }
@@ -1680,9 +1732,14 @@ void ua_cycle_device(int capture, int dir)
     char *want = capture ? in_want : out_want;
     for (int i = 0; i < n; i++)
         if (*want && !strcmp(want, SDL_GetAudioDeviceName(i, capture))) idx = i;
-    idx += dir;
-    if (idx < -1) idx = n - 1;
-    if (idx >= n) idx = -1;
+    /* the iPad's card (uaipad.h) is never the device: it runs only while the iPad streams. Passed over */
+    for (int k = 0; k <= n; k++) {
+        idx += dir;
+        if (idx < -1) idx = n - 1;
+        if (idx >= n) idx = -1;
+        const char *d = idx >= 0 ? SDL_GetAudioDeviceName(idx, capture) : NULL;
+        if (!d || !strstr(d, UI_CARD)) break;
+    }
     if (idx < 0) want[0] = 0;
     else snprintf(want, 128, "%s", SDL_GetAudioDeviceName(idx, capture));
     if (!capture) buffer_for(pick(0)), matched_period = 0; /* this interface's own buffer, if it has one */
@@ -1853,6 +1910,52 @@ void ua_set_usb_midi(int on)
     if (midi_ignore) midi_ignore(key, !on);
     lg("AUDIO", "midi: %s's USB MIDI %s (midi@%s, the pop-up)", key, on ? "used" : "left alone: other MIDI interfaces still work", key);
     save();
+}
+
+/* ---------------------------------------------------------------- the iPad (0.7.5, uaipad.h) */
+
+int ua_ipad(void)
+{
+    if (ipad_avail < 0) ipad_avail = ui_available("."); /* (once: the modules ship with the app, or not) */
+    return ipad_avail ? ipad_mode : -1;
+}
+
+int ua_ipad_port(void) { return ipad_mode ? ui_port() : 0; }
+
+void ua_set_ipad(int mode)
+{
+    if (mode < UI_OFF || mode > UI_SAMPLE || mode == ipad_mode || (mode && ua_ipad() < 0)) return;
+    char note[200] = "";
+    ui_stop();
+    if (mode == UI_OFF) {
+        ui_gadget_down();
+        ipad_mode = UI_OFF;
+        int back = ipad_took_link && link_follow_resume ? link_follow_resume() : 0;
+        lg("AUDIO", "ipad: off, the bottom port let go%s", back ? " (the clock link is back on it)" : "");
+        ipad_took_link = 0;
+        return;
+    }
+    if (!ipad_mode && link_follow_state && link_follow_stop && link_follow_state() > 0) /* (the port is the iPad's now) */
+        link_follow_stop(), ipad_took_link = 1;
+    char board[48] = "";
+    plat_board(plat_get(), board, sizeof board);
+    const char *product = plat_is_pro(board) == 1 ? "Brick Pro" : "Brick";
+    if (!ui_load(".", note, sizeof note) || !ui_gadget_up(mode, rate_hz, product, note, sizeof note)) {
+        lg("AUDIO", "ipad: not set up: %s", note);
+        ipad_mode = UI_OFF;
+        if (ipad_took_link && link_follow_resume) link_follow_resume();
+        ipad_took_link = 0;
+        return;
+    }
+    ipad_mode = mode;
+    if (!ui_start(mode, rate_hz)) lg("AUDIO", "ipad: the stream won't start (no libasound)");
+    lg("AUDIO", "ipad: %s%s", note, ipad_took_link ? "; the clock link off while it is" : "");
+}
+
+void ua_cycle_ipad(int dir)
+{
+    if (ua_ipad() < 0) return;
+    ua_set_ipad(((ipad_mode + (dir > 0 ? 1 : -1)) % 3 + 3) % 3);
 }
 
 void ua_cycle_clock(int dir)

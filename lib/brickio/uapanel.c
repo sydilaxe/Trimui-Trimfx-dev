@@ -45,7 +45,7 @@ void uap_menu_combo(void)
 int uap_menu_held(void) { return menu_down; }
 
 /* ---------------------------------------------------------------- the rows */
-enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_MIDI, R_APP };
+enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_MIDI, R_IPAD, R_APP };
 #define MAXROWS 40
 static const UapRow *app_rows;
 static int napp;
@@ -81,6 +81,7 @@ static int rows_now(int *ids)
     ids[n++] = R_DRIVER;
     if (ua_wifi_state() >= 0) ids[n++] = R_WIFI;
     if (ua_usb_midi() >= 0) ids[n++] = R_MIDI;
+    if (ua_ipad() >= 0) ids[n++] = R_IPAD;
     int hide = 0; /* under a folded fold row */
     for (int i = 0; i < napp && n < MAXROWS; i++) {
         unsigned f = app_rows[i].flags;
@@ -122,7 +123,7 @@ void uap_preset_adjust(int dir, void *presets)
 static const char *label(int id)
 {
     static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "CLOCK", "BUFFER", "LATENCY", /* as HI5's */
-                                    "AUDIO MODE", "DRIVER", "WI-FI", "USB MIDI"};
+                                    "AUDIO MODE", "DRIVER", "WI-FI", "USB MIDI", "IPAD USB"};
     return id >= R_APP ? app_rows[id - R_APP].label : l[id];
 }
 
@@ -180,6 +181,13 @@ static void value(int id, char *v, int n)
     }
     case R_WIFI: snprintf(v, (size_t)n, "%s", ua_wifi_state() ? "ON" : "OFF  (the audio mode's)"); break;
     case R_MIDI: snprintf(v, (size_t)n, "%s", ua_usb_midi() ? "ON" : "OFF  (audio only: other MIDI still works)"); break;
+    case R_IPAD: {
+        int m = ua_ipad(), port = ua_ipad_port();
+        /* RECORD: the iPad records the app's output; SAMPLE: the app's input is the iPad (uaipad.h) */
+        const char *st = !m ? "" : port == 2 ? "  iPad connected" : "  plug in the iPad";
+        snprintf(v, (size_t)n, "%s%s", m == 1 ? "RECORD" : m == 2 ? "SAMPLE" : "OFF", st);
+        break;
+    }
     default:
         if (id >= R_APP && app_rows[id - R_APP].value) app_rows[id - R_APP].value(v, n, app_rows[id - R_APP].ud);
         else v[0] = 0;
@@ -204,6 +212,7 @@ static void adjust(int id, int dir)
     case R_DRIVER: if (!ua_driver_forced()) ua_set_driver(dir > 0); break;
     case R_WIFI: ua_wifi(dir > 0); break;
     case R_MIDI: ua_set_usb_midi(dir > 0); break;
+    case R_IPAD: ua_cycle_ipad(dir); break;
     default:
         if (id >= R_APP && app_rows[id - R_APP].adjust) app_rows[id - R_APP].adjust(dir, app_rows[id - R_APP].ud);
     }

@@ -263,7 +263,7 @@ static void fix_lanes(const UarPage *p, UarRouting *r)
         }
         k = allowed_out(fl, list);
         if (in_list(list, k, L->out) < 0) L->out = UAR_OUT_MAIN;
-        L->mono = L->mono != 0, L->keep = L->keep != 0;
+        L->mono = L->mono != 0, L->keep = (fl & UAR_LANE_MIXED) || L->keep != 0;
     }
 }
 void uar_page_fix(UarPage *p)
@@ -347,7 +347,7 @@ static int shows(const UarPage *p, int lane, int f)
     case F_IN: return (fl & (UAR_LANE_INPUT | UAR_LANE_CHAIN)) != 0;
     case F_MONO: return (fl & (UAR_LANE_INPUT | UAR_LANE_CHAIN)) && in_is_ch(L->in);
     case F_OUT: return 1;
-    default: return out_is_own(L->out);
+    default: return out_is_own(L->out) && !(fl & UAR_LANE_MIXED);
     }
 }
 /* the rows shown now, in signal order: ROW_PRESET, then lane * NF + field */

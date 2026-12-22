@@ -8,6 +8,8 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**iPad over USB (brickio)**: plug the Brick's bottom USB-C port into an iPad, then set **IPAD USB** in the audio pop-up to RECORD (iPad apps such as AUM or GarageBand record the Brick's output) or SAMPLE (the iPad's audio comes in as the Brick's input). MIDI runs both ways in either setting. One audio direction at a time is the Brick's hardware limit. OFF gives the port back. Tested on the Brick Pro.
+
 **Controls shared with the other apps** (brickio's `padnav`): the buttons do what they did, and a held button now keeps
 the same pace in every app. The D-pad walks at a steady pace (in the pop-ups too), X / B speed up the longer they're held,
 hold L2 for fine steps, and L2 tapped alone steps the pedal's algorithm back.

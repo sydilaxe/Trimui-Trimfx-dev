@@ -129,7 +129,7 @@ build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(she
 	rm -f build/mux/$(NAME)/state.txt build/mux/$(NAME)/log.txt build/mux/$(NAME)/midimap.txt build/mux/$(NAME)/audio.txt build/mux/$(NAME)/presets/slot*.txt
 	cp build/trimui/$(APP) build/mux/$(NAME)/$(APP)
 	cp build/trimui/probe-iso build/mux/$(NAME)/probe-iso
-	cp lib/brickio/kmod/snd-usb-audio-bk.ko lib/brickio/kmod/bk-usb-audio.sh build/mux/$(NAME)/ # brickio's newer USB audio driver (<APP>_DRIVER=bk in launch.sh loads it), and its script
+	cp lib/brickio/kmod/snd-usb-audio-bk.ko lib/brickio/kmod/usb_f_uac2_bk.ko lib/brickio/kmod/usb_f_midi_bk.ko lib/brickio/kmod/bk-usb-audio.sh build/mux/$(NAME)/ # brickio's newer USB audio driver (<APP>_DRIVER=bk in launch.sh loads it), and its script
 	cp LICENSE build/mux/$(NAME)/LICENSE.txt
 	cp src/master/LICENSE-SP1Master.txt build/mux/$(NAME)/
 	cp $(MBED_DIR)/LICENSE build/mux/$(NAME)/LICENSE-mbedtls.txt # the binary carries Mbed TLS (the updater)

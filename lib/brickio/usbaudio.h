@@ -192,3 +192,13 @@ void ua_cycle_clock(int dir);
  * whose MIDI on the same USB link stalls the audio (the bluebox on the Brick). Other MIDI interfaces still work */
 int ua_usb_midi(void);
 void ua_set_usb_midi(int on);
+/* new in 0.7.5: an iPad on the bottom port (uaipad.h, docs/ipad.md), the audio pop-up's IPAD USB row. -1 not here (the
+ * app ships no usb_f_uac2_bk.ko / usb_f_midi_bk.ko, or no device controller), else 0 off, 1 RECORD (the iPad records
+ * the app's output, a copy: the interface keeps playing), 2 SAMPLE (the iPad's audio is the app's input, in place of
+ * the interface's pair). MIDI both ways in either (the "Brick" MIDI port). The app's clock link is off while it's on,
+ * and back after; off when the app ends (ua_stop) */
+int ua_ipad(void);
+void ua_set_ipad(int mode);
+void ua_cycle_ipad(int dir);
+/* 2 the iPad has the port, 1 the port is waiting for it, 0 off */
+int ua_ipad_port(void);
