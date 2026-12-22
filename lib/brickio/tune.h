@@ -6,7 +6,8 @@
  *   - every interrupt kept off the audio cores, new ones too (MustardOS spreads them over all but the
  *     first), but the USB controllers': rtsys.h puts the interface's on the input thread's core, and
  *     turns its autosuspend off, by default
- *   - Wi-Fi off (MustardOS's network script: stop, then start again), unless the app keeps it, for
+ *   - Wi-Fi off (the firmware's Wi-Fi script, plat.h: MustardOS's network script, or on NextUI and TrimUI OS
+ *     /etc/wifi/wifi_init.sh; stop, then start again), unless the app keeps it, for
  *     HI5S sync: a radio on the SDIO bus is a source of interrupts and of bus traffic. From the start,
  *     or (wifi_later) once the app says it's done with the network (tune_wifi(0): its update check),
  *     and on again if it needs it back (tune_wifi(1))
@@ -14,7 +15,7 @@
  * Everything changed is read first and put back afterwards, by a keeper: a small process forked by
  * tune_start that holds what was there and waits on a pipe from the app. The pipe closes when the
  * app ends, however it ends (quit, crash, killed), and the keeper then puts it all back and exits.
- * tune_stop is the same, early. Root is needed (the apps run as root on MustardOS); what can't be
+ * tune_stop is the same, early. Root is needed (the apps run as root on MustardOS and NextUI); what can't be
  * changed is passed over and said in the note. */
 #pragma once
 

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -64,6 +65,13 @@ static void (*raw_fn)(int, const uint8_t *, int, uint64_t, void *);
 static void *raw_ud;
 static int kick_fd = -1; /* eventfd: wakes the reader (output waiting, stopping) */
 static atomic_uint tx_dropped;
+
+/* USB interfaces whose MIDI is left alone (midi_ignore): their identities ("368e:0018"), and a count that moves on
+ * each change, so the reader lets go of ports it holds on one */
+#define MAXIGN 8
+static char ign[MAXIGN][24];
+static atomic_uint ign_gen;
+static unsigned ign_seen;
 
 
 
@@ -134,6 +142,57 @@ static int open_port(const char *path, int card, int sub, int flags)
     return fd;
 }
 
+/* a card's USB identity, "vvvv:pppp" ("" not USB) */
+static void card_key(int card, char *out, size_t n)
+{
+    out[0] = 0;
+    if (card < 0) return;
+    char p[64], t[32];
+    snprintf(p, sizeof p, "/proc/asound/card%d/usbid", card);
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    if (fgets(t, sizeof t, f)) t[strcspn(t, "\r\n")] = 0, snprintf(out, n, "%s", t);
+    fclose(f);
+}
+
+static int ignored_card(int card)
+{
+    char k[24];
+    card_key(card, k, sizeof k);
+    if (!*k) return 0;
+    pthread_mutex_lock(&lock);
+    int hit = 0;
+    for (int i = 0; i < MAXIGN && !hit; i++) hit = ign[i][0] && !strcasecmp(ign[i], k);
+    pthread_mutex_unlock(&lock);
+    return hit;
+}
+
+void midi_ignore(const char *key, int on)
+{
+    if (!key || !*key) return;
+    pthread_mutex_lock(&lock);
+    int at = -1, free_ = -1;
+    for (int i = 0; i < MAXIGN; i++) {
+        if (ign[i][0] && !strcasecmp(ign[i], key)) at = i;
+        if (!ign[i][0] && free_ < 0) free_ = i;
+    }
+    int changed = 0;
+    if (on && at < 0 && free_ >= 0) snprintf(ign[free_], sizeof ign[free_], "%s", key), changed = 1;
+    if (!on && at >= 0) ign[at][0] = 0, changed = 1;
+    pthread_mutex_unlock(&lock);
+    if (changed) atomic_fetch_add(&ign_gen, 1), kick();
+}
+
+int midi_ignored(const char *key)
+{
+    if (!key || !*key) return 0;
+    pthread_mutex_lock(&lock);
+    int hit = 0;
+    for (int i = 0; i < MAXIGN && !hit; i++) hit = ign[i][0] && !strcasecmp(ign[i], key);
+    pthread_mutex_unlock(&lock);
+    return hit;
+}
+
 /* (the reader thread; it takes the lock to add) */
 static void scan(void)
 {
@@ -143,6 +202,7 @@ static void scan(void)
         int card = -1, device = 0;
         char tail = 0;
         if (sscanf(g.gl_pathv[i], "/dev/snd/midiC%dD%d%c", &card, &device, &tail) != 2) card = -1;
+        if (card >= 0 && ignored_card(card)) continue; /* (its MIDI left alone: midi_ignore) */
         int nsub = card >= 0 ? ports_of(card, device) : 1;
         for (int sub = 0; sub < nsub && ndev < MAXDEV; sub++) {
             int have = 0;
@@ -346,6 +406,16 @@ static void *reader(void *arg)
     while (atomic_load(&running)) {
         struct pollfd pf[MAXDEV + 2];
         uint64_t now = now_ns();
+        unsigned g = atomic_load(&ign_gen);
+        if (g != ign_seen) { /* a change in what's left alone: let go of those ports now, take back the others */
+            ign_seen = g;
+            for (int k = ndev - 1; k >= 0; k--)
+                if (dev[k].card >= 0 && ignored_card(dev[k].card)) {
+                    fprintf(stderr, "midi: %s port %d left alone (its MIDI is off for this interface)\n", dev[k].path, dev[k].sub + 1);
+                    drop(k);
+                }
+            next_scan = 0;
+        }
         if (now >= next_scan || (again && now >= again)) {
             scan();
             next_scan = now_ns() + 2000000000ull;

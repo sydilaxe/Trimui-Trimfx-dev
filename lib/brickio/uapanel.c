@@ -45,7 +45,7 @@ void uap_menu_combo(void)
 int uap_menu_held(void) { return menu_down; }
 
 /* ---------------------------------------------------------------- the rows */
-enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_APP };
+enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_MIDI, R_APP };
 #define MAXROWS 40
 static const UapRow *app_rows;
 static int napp;
@@ -80,6 +80,7 @@ static int rows_now(int *ids)
     ids[n++] = R_MODE;
     ids[n++] = R_DRIVER;
     if (ua_wifi_state() >= 0) ids[n++] = R_WIFI;
+    if (ua_usb_midi() >= 0) ids[n++] = R_MIDI;
     int hide = 0; /* under a folded fold row */
     for (int i = 0; i < napp && n < MAXROWS; i++) {
         unsigned f = app_rows[i].flags;
@@ -121,7 +122,7 @@ void uap_preset_adjust(int dir, void *presets)
 static const char *label(int id)
 {
     static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "CLOCK", "BUFFER", "LATENCY", /* as HI5's */
-                                    "AUDIO MODE", "DRIVER", "WI-FI"};
+                                    "AUDIO MODE", "DRIVER", "WI-FI", "USB MIDI"};
     return id >= R_APP ? app_rows[id - R_APP].label : l[id];
 }
 
@@ -178,6 +179,7 @@ static void value(int id, char *v, int n)
         break;
     }
     case R_WIFI: snprintf(v, (size_t)n, "%s", ua_wifi_state() ? "ON" : "OFF  (the audio mode's)"); break;
+    case R_MIDI: snprintf(v, (size_t)n, "%s", ua_usb_midi() ? "ON" : "OFF  (audio only: other MIDI still works)"); break;
     default:
         if (id >= R_APP && app_rows[id - R_APP].value) app_rows[id - R_APP].value(v, n, app_rows[id - R_APP].ud);
         else v[0] = 0;
@@ -201,6 +203,7 @@ static void adjust(int id, int dir)
     case R_MODE: if (!ua_tune_forced()) ua_set_tune(dir > 0); break;
     case R_DRIVER: if (!ua_driver_forced()) ua_set_driver(dir > 0); break;
     case R_WIFI: ua_wifi(dir > 0); break;
+    case R_MIDI: ua_set_usb_midi(dir > 0); break;
     default:
         if (id >= R_APP && app_rows[id - R_APP].adjust) app_rows[id - R_APP].adjust(dir, app_rows[id - R_APP].ud);
     }
@@ -214,6 +217,7 @@ static void press(int id)
     else if (id == R_MODE) { if (!ua_tune_forced()) ua_set_tune(!ua_tune_next()); }
     else if (id == R_DRIVER) { if (!ua_driver_forced()) ua_set_driver(!ua_driver_next()); }
     else if (id == R_WIFI) ua_wifi(!ua_wifi_state());
+    else if (id == R_MIDI) ua_set_usb_midi(!ua_usb_midi());
     else if (id >= R_APP && app_rows[id - R_APP].press) app_rows[id - R_APP].press(app_rows[id - R_APP].ud);
     else adjust(id, 1);
 }

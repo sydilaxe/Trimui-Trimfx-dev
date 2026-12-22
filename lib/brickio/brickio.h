@@ -20,6 +20,7 @@
 #include "midi.h"     /* USB MIDI: the devices, a reader thread, clock out, raw tap, SysEx hook */
 #include "padnav.h"   /* the control scheme every app shares: d-pad moves, X/B change, hold L2 fine, Y dice */
 #include "perflog.h"  /* the performance log: STAT, PROC, JUMP, HINT, END */
+#include "plat.h"     /* the firmware: MustardOS, NextUI or TrimUI OS; its Wi-Fi script and board */
 #include "blocktime.h" /* the time an audio block stands for: events on their own frame */
 #include "rtsys.h"    /* the system around the audio: memory locked, no deep idle, USB awake, its interrupt placed */
 #include "sync.h"     /* HI5S, the Wi-Fi sync: tempo, bar phase, transport over UDP */

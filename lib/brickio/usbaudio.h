@@ -187,3 +187,8 @@ int ua_clock(char *name, int n, int *valid);
 /* the next source (dir 1) or the one before (-1): kept for the interface (clock@<key> in audio.txt), and the audio
  * opened again on it */
 void ua_cycle_clock(int dir);
+/* new in 0.7.5: the output interface's own USB MIDI: -1 it has none, 0 left alone, 1 used (as before). Off
+ * (midi@<vendor:product>=off in audio.txt, the pop-up's USB MIDI row) lets go of its MIDI ports, for an interface
+ * whose MIDI on the same USB link stalls the audio (the bluebox on the Brick). Other MIDI interfaces still work */
+int ua_usb_midi(void);
+void ua_set_usb_midi(int on);
