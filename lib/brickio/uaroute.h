@@ -67,6 +67,8 @@ typedef struct {
 #define UAR_LANE_INPUT 1u  /* it takes an input: MAIN IN, a pair, a channel */
 #define UAR_LANE_IN_OFF 2u /* ... or none */
 #define UAR_LANE_CHAIN 4u  /* it can hear the lane before it, and go on to the next */
+#define UAR_LANE_MIXED 8u  /* its sound is always in the main mix as well (a stem the app copies out of a mix it
+                            * makes itself): on an output of its own it stays in the mix, and IN MAIN MIX isn't shown */
 typedef struct {
     const char *name; /* "TONE", "BREAK 1", "KICK" (upper case, short) */
     unsigned flags;

@@ -269,6 +269,8 @@ static void (*sink)(const uint8_t *b, int n, uint64_t t_us, void *ud);
 static void *sink_ud;
 static void (*notice_fn)(const char *msg);
 static pthread_t th;
+static char last_app[48];
+static int started_once;
 
 int link_follow_state(void)
 {
@@ -424,6 +426,7 @@ int link_follow_start(const char *app, void (*on_bytes)(const uint8_t *b, int n,
         return 0;
     }
     sink = on_bytes, sink_ud = ud, notice_fn = notice;
+    snprintf(last_app, sizeof last_app, "%s", app ? app : ""), started_once = 1; /* (for link_follow_resume) */
     char udc[64];
     if (access("/sys/kernel/config/usb_gadget", W_OK) != 0) {
         fprintf(stderr, "link: no USB gadget configfs here, not linking\n");
@@ -464,6 +467,12 @@ int link_follow_start(const char *app, void (*on_bytes)(const uint8_t *b, int n,
 }
 
 void link_follow_data(int on) { data_want = on; }
+
+int link_follow_resume(void)
+{
+    if (set_up || !started_once) return set_up;
+    return link_follow_start(last_app, sink, sink_ud, notice_fn);
+}
 
 int link_data_open(int *out_fd, int *in_fd)
 {
