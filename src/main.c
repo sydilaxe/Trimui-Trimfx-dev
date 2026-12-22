@@ -39,6 +39,7 @@
 #include "midi.h"
 #include "usbaudio.h"
 #include "uapanel.h"
+#include "padnav.h"
 #include "uaroute.h"
 #include "net.h"
 #include "update.h"
@@ -304,8 +305,11 @@ static int sel[NCOL] = {R_K1, R_K1, R_K1, R_K1, MR_IN};
 static int overlay, ov_sel[NOV], ov_scroll[NOV];
 static int tog_sel;             /* MASTER's toggle row: 0 M (matrix), 1 L (latch), 2 H (hold) */
 static int ret_col = COL_VERB;  /* the pedal MASTER was entered from: <- and F2 go back to it */
-static int fine_now;            /* L2 held: X / B turn in fine steps */
-static int l2_armed, l2_used;   /* L2 alone steps the algorithm back as it is let go; with X / B it is FINE */
+/* brickio's shared controls: the repeats' pace, L2 held for FINE, and L2 tapped alone (the algorithm back) */
+_Static_assert((int)BI_UP == (int)PN_UP && (int)BI_A == (int)PN_A && (int)BI_L2 == (int)PN_L2 &&
+                   (int)BI_START == (int)PN_START && (int)BI_MENU == (int)PN_COUNT, "TrimFX's buttons are padnav's, in its order");
+static PadNav nav;
+#define fine_now pn_held(&nav, PN_L2) /* L2 held: X / B turn in fine steps */
 static char toast_msg[96];
 static Uint32 toast_until;
 static float sx[2], sy[2];     /* the sticks: x right, y up */
@@ -697,7 +701,7 @@ static void route_open(void)
 
 static void adjust(int dir, int big)
 {
-    if (fine_now) big = 0, l2_used = 1;
+    if (fine_now) big = 0;
     float step = fine_now ? 0.002f : big ? 0.05f : 0.01f;
     if (overlay == OV_SETUP) {
         switch (ov_sel[OV_SETUP]) {
@@ -843,8 +847,6 @@ static void press_a(void)
 
 /* ---------------------------------------------------------------- input */
 static int held[BI_COUNT];
-static Uint32 rep_at[BI_COUNT];
-static int rep_n[BI_COUNT];
 static int running = 1;
 
 /* ---------------------------------------------------------------- the log (perflog.h) */
@@ -1010,21 +1012,19 @@ static void button(BiButton b, int down)
     }
     if (down && held[BI_MENU]) uap_menu_combo();
     held[b] = down;
-    if (b == BI_L2 && !down) { /* L2 alone: the algorithm back; L2 with X / B: it was FINE */
-        fine_now = 0;
-        if (l2_armed && !l2_used) {
+    PnAction pa;
+    int tap = (int)b < PN_COUNT && pn_button(&nav, (int)b, down, SDL_GetTicks(), &pa) && pa.kind == PN_TAP;
+    if (b == BI_L2 && !down) { /* L2 alone: the algorithm back; L2 with another button: it was FINE */
+        if (tap) {
             int m = focus_mod, na = eng_info(m)->nalgo;
             base.m[m].algo = (base.m[m].algo - 1 + na) % na;
             toast("%s: %s", eng_info(m)->name, eng_info(m)->algo[base.m[m].algo]);
             changed();
         }
-        l2_armed = 0;
         return;
     }
     if (!down) return;
     if (pop_button(b)) return;
-    rep_at[b] = SDL_GetTicks() + 350;
-    rep_n[b] = 0;
     if (upd_open) { update_button(b); return; }
     if (b == BI_SELECT) { sel_down_at = SDL_GetTicks(); sel_long = 0; }
     if (b != BI_A) init_armed = 0;
@@ -1075,7 +1075,7 @@ static void button(BiButton b, int down)
         overlay = OV_NONE;
         set_col(col < COL_MASTER ? COL_MASTER : ret_col);
         break;
-    case BI_L2: l2_armed = 1; l2_used = 0; fine_now = 1; break; /* the step back is on release */
+    case BI_L2: break; /* the step back is on release, if L2 was tapped alone */
     case BI_R2: {
         int m = focus_mod, na = eng_info(m)->nalgo;
         base.m[m].algo = (base.m[m].algo + 1) % na;
@@ -1389,21 +1389,20 @@ static void repeats(void)
     Uint32 now = SDL_GetTicks();
     if (held[BI_SELECT] && !sel_long && now - sel_down_at > 1000) { sel_long = 1; if (overlay != OV_DEEP) overlay = OV_NONE; learn_on(!midi_learn); }
     if (midi_learn || uap_is_open() || upd_open) return;
-    static const BiButton R[6] = {BI_UP, BI_DOWN, BI_LEFT, BI_RIGHT, BI_X, BI_B};
-    for (int i = 0; i < 6; i++) {
-        BiButton b = R[i];
-        if (!held[b] || now < rep_at[b]) continue;
-        rep_n[b]++;
+    /* brickio's padnav paces the repeats: the D-pad steady, X / B faster the longer they're held (not with L2) */
+    PnAction r[8];
+    int n = pn_tick(&nav, now, r, 8);
+    for (int i = 0; i < n; i++) {
+        BiButton b = (BiButton)r[i].button;
+        if (!held[b]) continue;
         int turn = overlay ? b == BI_LEFT || b == BI_RIGHT : b == BI_X || b == BI_B;
-        /* turning speeds up the longer it's held (not with L2: fine); moving keeps a steady pace */
-        rep_at[b] = now + (!turn ? 140 : rep_n[b] > 12 && !fine_now ? 30 : 70);
         if (!turn) {
             if (b == BI_X || b == BI_B) continue; /* in an overlay: B closes, X does nothing */
             if (overlay) move_row(b == BI_UP ? -1 : 1);
             else if (b == BI_UP || b == BI_DOWN) board_move(0, b == BI_UP ? -1 : 1);
             else board_move(b == BI_LEFT ? -1 : 1, 0);
         } else if (!(col == COL_MASTER && !overlay && (sel[col] == MR_SLOT || sel[col] == MR_TOGS)))
-            adjust(b == BI_LEFT || b == BI_B ? -1 : 1, rep_n[b] > 12);
+            adjust(b == BI_LEFT || b == BI_B ? -1 : 1, r[i].speed == PN_COARSE || (overlay && r[i].repeat > 12));
     }
 }
 
@@ -2550,6 +2549,8 @@ static void nav_is(const char *what, int c, int s)
 static void nav_check(const char *what, int ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); nav_fails += !ok; }
 static int nav_test(void)
 {
+    pn_init(&nav);
+    nav.tap_mods = PN_BIT(PN_L2); /* START saves, on its press */
     patch_default(&base);
     overlay = OV_NONE;
     set_col(COL_TONE);
@@ -2614,6 +2615,8 @@ static int nav_test(void)
 int main(int argc, char **argv)
 {
     (void)argc;
+    pn_init(&nav);
+    nav.tap_mods = PN_BIT(PN_L2); /* START saves, on its press */
     /* the app's folder: where the binary is (presets and state live there) */
     {
         char exe[512];

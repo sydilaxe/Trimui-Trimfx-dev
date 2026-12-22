@@ -8,6 +8,10 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**Controls shared with the other apps** (brickio's `padnav`): the buttons do what they did, and a held button now keeps
+the same pace in every app. The D-pad walks at a steady pace (in the pop-ups too), X / B speed up the longer they're held,
+hold L2 for fine steps, and L2 tapped alone steps the pedal's algorithm back.
+
 **USB audio: low latency, resilient (brickio)**
 - A USB interface is opened direct (`plughw`), skipping the shared dmix/dsnoop path and its ~90 ms floor.
   The round trip is about 25 ms at the default 256-frame buffer, lower at 128 or 64 where the interface keeps up.
