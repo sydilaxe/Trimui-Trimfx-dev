@@ -2,6 +2,7 @@
 /* USB audio for the TrimUI Brick / Brick Pro: see usbaudio.h. */
 #define _GNU_SOURCE
 #include "usbaudio.h"
+#include "monotime.h"
 
 #include <errno.h>
 #include <glob.h>
@@ -31,6 +32,7 @@
 #include "uaipad.h"
 #include "link.h"
 #include "plat.h"
+#include "safefile.h"
 
 /* (midi.c may not be linked into an app: then the USB MIDI row does nothing) */
 __attribute__((weak)) void midi_ignore(const char *key, int on);
@@ -116,11 +118,12 @@ static void lg(const char *tag, const char *fmt, ...)
     else fprintf(stderr, "%s %s\n", tag, b);
 }
 
-static uint64_t now_ns(void)
+/* <app>_<what> from the environment (NULL if unset) */
+static const char *app_env(const char *app, const char *what)
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    char n[64];
+    snprintf(n, sizeof n, "%s_%s", app, what);
+    return getenv(n);
 }
 
 static void go_realtime(atomic_int *flag, int prio, int core)
@@ -147,19 +150,15 @@ static int pw_keep;          /* <APP>_PIPEWIRE=keep: an interface PipeWire holds
 static char pw_note[200];    /* (a PipeWire give-back at start, logged in ua_start) */
 static void pin_cores(const char *app)
 {
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_MLOCK", app);
-    const char *e = getenv(envn);
+    const char *e = app_env(app, "MLOCK");
     mlock_mode = e && *e ? atoi(e) : 1;
     if (mlock_mode) rts_lock_memory(mlock_mode >= 2, mem_note, sizeof mem_note);
-    snprintf(envn, sizeof envn, "%s_PIN", app);
-    e = getenv(envn);
+    e = app_env(app, "PIN");
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if ((e && *e == '0') || n < 3) return;
     /* <app>_CORES=out,in chooses them (an app with threads of its own to place: see ua_cores) */
     int oc = (int)n - 1, ic = (int)n - 2;
-    snprintf(envn, sizeof envn, "%s_CORES", app);
-    if ((e = getenv(envn)) && sscanf(e, "%d,%d", &oc, &ic) == 2 && (oc < 0 || oc >= n || ic < 0 || ic >= n || oc == ic)) oc = (int)n - 1, ic = (int)n - 2;
+    if ((e = app_env(app, "CORES")) && sscanf(e, "%d,%d", &oc, &ic) == 2 && (oc < 0 || oc >= n || ic < 0 || ic >= n || oc == ic)) oc = (int)n - 1, ic = (int)n - 2;
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int i = 0; i < n; i++)
@@ -278,14 +277,11 @@ static void load_choices(void)
 
 static void tune_for(const char *app)
 {
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_TUNE", app);
-    const char *e = getenv(envn);
+    const char *e = app_env(app, "TUNE");
     tune_env = e && *e;
     if (e && *e == '0') return;
     if (!tune_env && set_tune == 0) return; /* off in the pop-up */
-    snprintf(envn, sizeof envn, "%s_WIFI", app);
-    const char *w = getenv(envn);
+    const char *w = app_env(app, "WIFI");
     TuneConfig t = {.keep_off = 0, .keep_wifi = w && *w == '1', .wifi_later = !(w && *w == '0')};
     if (out_core >= 0) t.keep_off |= 1u << out_core;
     if (in_core >= 0) t.keep_off |= 1u << in_core;
@@ -314,9 +310,7 @@ static int want_new_driver(const char *key)
 
 static void driver_for(const char *app)
 {
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_DRIVER", app);
-    const char *e = getenv(envn);
+    const char *e = app_env(app, "DRIVER");
     driver_env = e && *e;
     /* the newer driver keeps the interfaces it took until they're unplugged or the Brick restarts: an app (or
      * the Probe) that ran with it before leaves them there. The built-in one chosen now: given back first */
@@ -336,8 +330,7 @@ static void driver_for(const char *app)
         kd_filter(NULL), kd_give_back();
         return;
     }
-    snprintf(envn, sizeof envn, "%s_DRIVER_KO", app);
-    const char *ko = getenv(envn);
+    const char *ko = app_env(app, "DRIVER_KO");
     if (kd_load(ko && *ko ? ko : NULL) == 0) kdrv_on = 1, kd_give_back(), kd_take(); /* (an interface set to the built-in one, back first) */
     else kd_guard_clear(); /* nothing loaded: nothing to guard */
 }
@@ -448,16 +441,12 @@ void ua_pin(const char *app)
     load_choices();
     pin_cores(app);
     tune_for(app);
-    char envu[64];
-    snprintf(envu, sizeof envu, "%s_USBCONFIG", app);
-    const char *ue = getenv(envu);
+    const char *ue = app_env(app, "USBCONFIG");
     usbcfg_env = ue && !strcmp(ue, "more") ? 1 : ue && !strcmp(ue, "keep") ? -1 : 0;
     usb_configs(cfg_note, sizeof cfg_note);
     driver_for(app);
     if (kdrv_on) term_clean(); /* (a quit by SIGTERM isn't taken for a crash) */
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_PIPEWIRE", app);
-    const char *pe = getenv(envn);
+    const char *pe = app_env(app, "PIPEWIRE");
     pw_keep = pe && !strcmp(pe, "keep");
     pwf_init("pipewire-off.txt", pw_note, sizeof pw_note); /* (in the working folder, as driver.run) */
 }
@@ -488,7 +477,7 @@ static void in_cb(void *ud, Uint8 *stream, int len)
     go_realtime(&rt_in, 82, in_core); /* above the output: it only copies, and must never miss a period */
     int ch = atomic_load_explicit(&in_ch, memory_order_relaxed);
     ar_push(&ring, (const float *)stream, len / (int)(sizeof(float) * (unsigned)ch), ch,
-            cfg.process_mc ? AR_ALL : atomic_load_explicit(&in_pair, memory_order_relaxed), now_ns());
+            cfg.process_mc ? AR_ALL : atomic_load_explicit(&in_pair, memory_order_relaxed), mono_ns());
 }
 
 /* ---------------------------------------------------------------- the latency test
@@ -657,7 +646,7 @@ static void out_cb(void *ud, Uint8 *stream, int len)
     static float in[MAXFR * 2], out[MAXFR * 2];
     if (!ftz) flush_denormals(), ftz = 1;
     go_realtime(&rt_out, 80, out_core);
-    uint64_t t = now_ns(), prev = atomic_exchange_explicit(&last_call_ns, t, memory_order_relaxed);
+    uint64_t t = mono_ns(), prev = atomic_exchange_explicit(&last_call_ns, t, memory_order_relaxed);
     /* a dropout: a gap past what the device can hold (two of its periods, or of our buffers) */
     unsigned per = atomic_load_explicit(&hw_period_a, memory_order_relaxed);
     int ch = atomic_load_explicit(&out_ch, memory_order_relaxed), pair = atomic_load_explicit(&out_pair, memory_order_relaxed);
@@ -702,7 +691,7 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
     static float in[MAXFR * 2], out[MAXFR * 2];
     if (!ftz) flush_denormals(), ftz = 1;
     if (frames > MAXFR) frames = MAXFR;
-    uint64_t woke = now_ns(); /* (the input's period has just come in: the block's stretch ends here) */
+    uint64_t woke = mono_ns(); /* (the input's period has just come in: the block's stretch ends here) */
     atomic_store_explicit(&last_call_ns, woke, memory_order_relaxed);
     atomic_fetch_add_explicit(&out_calls, 1, memory_order_relaxed);
     int ch = atomic_load_explicit(&in_ch, memory_order_relaxed), a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2, b = a + 1, clips = 0;
@@ -967,9 +956,7 @@ static const char *pick(int capture)
             if (d && !strcmp(d, want)) return d;
         }
     }
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_%s", cfg.app, capture ? "INPUT" : "AUDIO");
-    const char *env = getenv(envn);
+    const char *env = app_env(cfg.app, capture ? "INPUT" : "AUDIO");
     if (env && !strcasecmp(env, "internal")) return NULL;
     for (int i = 0; i < n; i++) {
         const char *d = SDL_GetAudioDeviceName(i, capture);
@@ -981,9 +968,7 @@ static const char *pick(int capture)
 
 static int asked_out(void)
 {
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_AUDIO", cfg.app);
-    const char *env = getenv(envn);
+    const char *env = app_env(cfg.app, "AUDIO");
     return *out_want || (env && *env && strcasecmp(env, "auto"));
 }
 
@@ -1264,16 +1249,20 @@ static void close_all(void)
     out_name[0] = in_name[0] = 0;
 }
 
+static void ipad_up(int mode);
+
 /* UA_RATE_DEVICE: the rate for the interfaces about to open, decided, and the app told (once a rate) */
-static int follow_rate(void)
+static int follow_rate(const char *o, const char *i)
 {
-    const char *o = pick(0), *i = cfg.no_input ? NULL : pick(1);
     int r = rate_for(o, i), changed = r != rate_hz;
     if (changed) {
         close_all();
         lg("AUDIO", "rate: %d Hz, the interface's own (was %d)", r, rate_hz);
+        int ipad_rebind = ipad_mode && ui_rate_for(r) != ui_rate_for(rate_hz); /* (the gadget's rate is in its descriptors) */
         rate_hz = r, ring.rate = r;
         if (!buf_user) buffer = sdl_start();
+        if (ipad_rebind) ui_stop(), ipad_up(ipad_mode); /* the iPad at the new rate too */
+        else if (ipad_mode) ui_start(ipad_mode, r);
     }
     if (changed || !rate_told) {
         rate_told = 1;
@@ -1284,21 +1273,19 @@ static int follow_rate(void)
 
 static void follow(int force)
 {
-    if (rate_device && follow_rate()) buffer_for(pick(0)), matched_period = 0, force = 1; /* (the new interface's own buffer, at the new rate) */
-    {
-        const char *o = pick(0), *i = cfg.no_input ? NULL : pick(1);
-        if (duplex_wanted(o, i)) {
-            if (!force && duplex_on && dx_alive() && !strcmp(o, out_name) && !strcmp(i ? i : "", in_name)) return; /* as it is */
-            if (!force && strcmp(o, out_name)) buffer_for(o), matched_period = 0;
-            if (start_duplex(o, i)) return;
-        }
-        if (duplex_on) dx_stop(), duplex_on = 0, out_name[0] = in_name[0] = 0, force = 1;
+    /* the devices wanted now (each pick looks through SDL's list and the cards) */
+    const char *o = pick(0), *i = cfg.no_input ? NULL : pick(1);
+    if (rate_device && follow_rate(o, i)) buffer_for(o), matched_period = 0, force = 1; /* (the new interface's own buffer, at the new rate) */
+    if (duplex_wanted(o, i)) {
+        if (!force && duplex_on && dx_alive() && !strcmp(o, out_name) && !strcmp(i ? i : "", in_name)) return; /* as it is */
+        if (!force && strcmp(o, out_name)) buffer_for(o), matched_period = 0;
+        if (start_duplex(o, i)) return;
     }
-    const char *o = pick(0);
+    if (duplex_on) dx_stop(), duplex_on = 0, out_name[0] = in_name[0] = 0, force = 1;
+    o = pick(0), i = cfg.no_input ? NULL : pick(1); /* (again: a DUPLEX try can change SDL's list, PipeWire let go) */
     int out_changes = force || !out_dev || strcmp(o ? o : "", out_name);
     if (out_changes && !force) buffer_for(o), matched_period = 0;
     if (out_changes) open_out(o);
-    const char *i = pick(1);
     if (cfg.no_input) { /* playback only: no input opened at all */
         if (in_dev) SDL_CloseAudioDevice(in_dev), in_dev = 0;
         atomic_store_explicit(&have_in, 0, memory_order_release);
@@ -1319,10 +1306,10 @@ static void follow(int force)
 static void save(void)
 {
     if (!cfg.settings) return;
-    char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.tmp", cfg.settings);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    static int failed; /* said once, until a save works again */
+    SafeFile sf;
+    FILE *f = safe_open(&sf, cfg.settings);
+    if (!f) goto done;
     fprintf(f, "in=%s\nout=%s\nin_pair=%d\nout_pair=%d\nbuffer=%d\n", in_want, out_want, in_pair_want, out_pair_want, buf_global);
     for (int i = 0; i < NDEVBUF; i++)
         if (devbuf[i].id[0]) fprintf(f, "buffer@%s=%d\n", devbuf[i].id, devbuf[i].frames);
@@ -1338,8 +1325,10 @@ static void save(void)
         if (devset[i].clock[0]) fprintf(f, "clock@%s=%s\n", devset[i].key, devset[i].clock);
         if (devset[i].midi == 0) fprintf(f, "midi@%s=off\n", devset[i].key);
     }
-    fclose(f);
-    rename(tmp, cfg.settings);
+done:
+    if (safe_close(&sf, 0)) { failed = 0; return; }
+    if (!failed) lg("AUDIO", "audio.txt: not saved (%s): the one before stays", strerror(errno));
+    failed = 1;
 }
 
 static void load(void)
@@ -1475,9 +1464,7 @@ void ua_start(const UaConfig *c)
     rate_device = c->rate == UA_RATE_DEVICE, rate_told = 0;
     rate_hz = c->rate >= 8000 && c->rate <= 384000 ? c->rate : 48000;
     if (rate_device) {
-        char envr[64];
-        snprintf(envr, sizeof envr, "%s_RATE", cfg.app);
-        const char *re = getenv(envr);
+        const char *re = app_env(cfg.app, "RATE");
         if (re && atoi(re) >= 8000 && atoi(re) <= 384000) rate_device = 0, rate_hz = atoi(re);
     }
     ar_init(&ring);
@@ -1489,7 +1476,7 @@ void ua_start(const UaConfig *c)
     }
     if (!cfg.process && !cfg.process_mc) return; /* (nothing to run) */
     ua_pin(cfg.app); /* (if the app didn't before SDL_Init) */
-    memset(&wl, 0, sizeof wl), wl.t0 = now_ns();
+    memset(&wl, 0, sizeof wl), wl.t0 = mono_ns();
     if (*pin_note) lg("AUDIO", "%s", pin_note);
     if (*cfg_note) lg("AUDIO", "%s", cfg_note);
     if (cfg.process_mc) lg("AUDIO", "every channel to the app (up to %d each way direct, %d through SDL)", MAXCH, SDLCH);
@@ -1500,31 +1487,24 @@ void ua_start(const UaConfig *c)
     else if (!driver_env && set_driver == 0) lg("AUDIO", "driver: the built-in one (chosen on the audio pop-up, kept in audio.txt)");
     if (*drv_note) lg("AUDIO", "driver: %s", drv_note), drv_note[0] = 0;
     load();
-    char envn[64];
-    snprintf(envn, sizeof envn, "%s_BUFFER", cfg.app);
-    const char *e = getenv(envn);
+    const char *e = app_env(cfg.app, "BUFFER");
     if (!valid_buffer(buf_user)) buf_user = 0;
     buf_global = buf_user;
     env_buffer = e && *e && valid_buffer(atoi(e)) ? atoi(e) : 0;
-    snprintf(envn, sizeof envn, "%s_DIRECT", cfg.app);
-    e = getenv(envn);
+    e = app_env(cfg.app, "DIRECT");
     direct_off = e && *e == '0';
-    snprintf(envn, sizeof envn, "%s_DUPLEX", cfg.app);
-    e = getenv(envn);
+    e = app_env(cfg.app, "DUPLEX");
     duplex_off = e && *e == '0';
-    snprintf(envn, sizeof envn, "%s_PERIODS", cfg.app);
-    e = getenv(envn);
+    e = app_env(cfg.app, "PERIODS");
     duplex_periods = e && atoi(e) >= 3 ? 3 : 2;
     periods_env = e && *e;
     struct { const char *name; int *flag; } onoff[] = {
         {"NOIDLE", &noidle_on}, {"USBPM", &usbpm_on}, {"IRQ", &irq_on}, {"RESAMPLE", &resample_on}};
     for (unsigned k = 0; k < sizeof onoff / sizeof onoff[0]; k++) {
-        snprintf(envn, sizeof envn, "%s_%s", cfg.app, onoff[k].name);
-        e = getenv(envn);
+        e = app_env(cfg.app, onoff[k].name);
         *onoff[k].flag = !(e && *e == '0');
     }
-    snprintf(envn, sizeof envn, "%s_NATIVE", cfg.app);
-    e = getenv(envn);
+    e = app_env(cfg.app, "NATIVE");
     native_want = !(e && *e == '0'); /* on: no plug layer; plughw whenever the interface won't */
     if (*mem_note) lg("AUDIO", "%s (%s_MLOCK=0 turns this off)", mem_note, cfg.app);
     if (noidle_on && noidle_fd < 0) {
@@ -1709,7 +1689,7 @@ const char *ua_note_text(int note, char *b, int n)
 void ua_stop(void)
 {
     if (started) {
-        double min = (double)(now_ns() - wl.t0) / 60e9;
+        double min = (double)(mono_ns() - wl.t0) / 60e9;
         lg("SUMMARY", "%.1f min: %u output dropouts, %u input underruns, %u skips, %u clips in / %u out, %u reopens, %u slips; "
            "%u of the 10 s windows had an issue; latency ~%.1f ms, %.1f-%.1f over the run (%s)", min, wl.td, wl.tu, wl.ts, wl.tic, wl.toc,
            wl.tr, wl.tsl, wl.windows, wl.lat, wl.lmin, wl.lmax, *wl.path ? wl.path : "never opened");
@@ -1890,12 +1870,17 @@ int ua_clock(char *name, int n, int *valid)
 int ua_usb_midi(void)
 {
     if (!started || !(out_dev || duplex_on)) return -1;
-    int usb, card = card_of(out_name, &usb);
-    char key[24] = "", p[64];
-    if (card < 0 || !usb || !uad_key(card, key, sizeof key)) return -1;
-    snprintf(p, sizeof p, "/dev/snd/midiC%dD0", card);
-    if (access(p, F_OK) != 0) return -1;
-    int k = devset_slot(key, 0);
+    static struct { char name[128], key[24]; Uint32 at; int read; } um; /* (the pop-up asks every frame: the card's files once a second) */
+    if (!um.read || strcmp(um.name, out_name) || (Uint32)(SDL_GetTicks() - um.at) > 1000) {
+        int usb, card = card_of(out_name, &usb);
+        char p[64];
+        snprintf(p, sizeof p, "/dev/snd/midiC%dD0", card);
+        if (card < 0 || !usb || !uad_key(card, um.key, sizeof um.key) || access(p, F_OK) != 0) um.key[0] = 0;
+        snprintf(um.name, sizeof um.name, "%s", out_name);
+        um.at = SDL_GetTicks(), um.read = 1;
+    }
+    if (!um.key[0]) return -1;
+    int k = devset_slot(um.key, 0);
     return k >= 0 && devset[k].midi == 0 ? 0 : 1;
 }
 
@@ -1922,34 +1907,45 @@ int ua_ipad(void)
 
 int ua_ipad_port(void) { return ipad_mode ? ui_port() : 0; }
 
-void ua_set_ipad(int mode)
+/* the iPad off, and the clock link given the port back if it was lent: 1 if it was */
+static int ipad_off(void)
 {
-    if (mode < UI_OFF || mode > UI_SAMPLE || mode == ipad_mode || (mode && ua_ipad() < 0)) return;
+    ipad_mode = UI_OFF;
+    int back = ipad_took_link && link_follow_resume ? link_follow_resume() : 0;
+    ipad_took_link = 0;
+    return back;
+}
+
+/* the gadget (re)bound and the iPad's stream started at rate_hz (its thread already stopped) */
+static void ipad_up(int mode)
+{
     char note[200] = "";
-    ui_stop();
-    if (mode == UI_OFF) {
-        ui_gadget_down();
-        ipad_mode = UI_OFF;
-        int back = ipad_took_link && link_follow_resume ? link_follow_resume() : 0;
-        lg("AUDIO", "ipad: off, the bottom port let go%s", back ? " (the clock link is back on it)" : "");
-        ipad_took_link = 0;
-        return;
-    }
-    if (!ipad_mode && link_follow_state && link_follow_stop && link_follow_state() > 0) /* (the port is the iPad's now) */
-        link_follow_stop(), ipad_took_link = 1;
     char board[48] = "";
     plat_board(plat_get(), board, sizeof board);
     const char *product = plat_is_pro(board) == 1 ? "Brick Pro" : "Brick";
     if (!ui_load(".", note, sizeof note) || !ui_gadget_up(mode, rate_hz, product, note, sizeof note)) {
         lg("AUDIO", "ipad: not set up: %s", note);
-        ipad_mode = UI_OFF;
-        if (ipad_took_link && link_follow_resume) link_follow_resume();
-        ipad_took_link = 0;
+        ipad_off();
         return;
     }
     ipad_mode = mode;
     if (!ui_start(mode, rate_hz)) lg("AUDIO", "ipad: the stream won't start (no libasound)");
     lg("AUDIO", "ipad: %s%s", note, ipad_took_link ? "; the clock link off while it is" : "");
+}
+
+void ua_set_ipad(int mode)
+{
+    if (mode < UI_OFF || mode > UI_SAMPLE || mode == ipad_mode || (mode && ua_ipad() < 0)) return;
+    ui_stop();
+    if (mode == UI_OFF) {
+        ui_gadget_down();
+        int back = ipad_off();
+        lg("AUDIO", "ipad: off, the bottom port let go%s", back ? " (the clock link is back on it)" : "");
+        return;
+    }
+    if (!ipad_mode && link_follow_state && link_follow_stop && link_follow_state() > 0) /* (the port is the iPad's now) */
+        link_follow_stop(), ipad_took_link = 1;
+    ipad_up(mode);
 }
 
 void ua_cycle_ipad(int dir)

@@ -2,6 +2,7 @@
 /* The Brick link's data channel in use (see blinkio.h). */
 #define _GNU_SOURCE
 #include "blinkio.h"
+#include "monotime.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -28,19 +29,6 @@
 #define HELLO_EVERY_US 500000
 #define PEER_GONE_US 1500000
 #define MIDI_Q 8192
-
-static uint64_t now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000;
-}
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
 
 typedef struct {
     float buf[OUT_FRAMES * 2];
@@ -105,7 +93,7 @@ static void on_signal(int sig) { (void)sig; }
 static void peer_check(BlSession *s)
 {
     uint64_t t = atomic_load(&s->last_heard);
-    if (atomic_load(&s->peer_up) && now_us() - t > PEER_GONE_US && atomic_exchange(&s->peer_up, 0)) {
+    if (atomic_load(&s->peer_up) && mono_us() - t > PEER_GONE_US && atomic_exchange(&s->peer_up, 0)) {
         if (s->c.on_peer) {
             BlinkHello h;
             pthread_mutex_lock(&s->peer_lock);
@@ -118,7 +106,7 @@ static void peer_check(BlSession *s)
 
 int bl_peer(BlSession *s, BlinkHello *h)
 {
-    int up = atomic_load(&s->peer_up) && now_us() - atomic_load(&s->last_heard) <= PEER_GONE_US;
+    int up = atomic_load(&s->peer_up) && mono_us() - atomic_load(&s->last_heard) <= PEER_GONE_US;
     if (h) {
         pthread_mutex_lock(&s->peer_lock);
         *h = s->peer;
@@ -175,7 +163,7 @@ void bl_ping(BlSession *s)
 {
     if (!s)
         return;
-    atomic_store(&s->ping_out, now_us());
+    atomic_store(&s->ping_out, mono_us());
     sem_post(&s->wake);
 }
 
@@ -222,7 +210,7 @@ static void *tx_loop(void *arg)
             break;
         peer_check(s);
         int peer = bl_peer(s, NULL), r = 0;
-        uint64_t t = now_us();
+        uint64_t t = mono_us();
 
         if (t >= atomic_load(&s->hello_due)) {
             BlinkHello h;
@@ -290,7 +278,7 @@ static void *tx_loop(void *arg)
 static void got(BlSession *s, const BlinkFrame *f)
 {
     float *tmp = s->rx_tmp;
-    uint64_t t = now_us();
+    uint64_t t = mono_us();
     atomic_store(&s->last_heard, t);
     switch (f->type) {
     case BLINK_HELLO: {
@@ -335,7 +323,7 @@ static void got(BlSession *s, const BlinkFrame *f)
         atomic_store(&s->in_rate[p], (int)a.rate);
         atomic_store(&s->in_block[p], (int)a.frames);
         atomic_store(&s->in_heard[p], a.heard);
-        ar_push(ring, tmp, a.frames, a.channels, 0, now_ns());
+        ar_push(ring, tmp, a.frames, a.channels, 0, mono_ns());
         atomic_fetch_add(&s->rx_frames, a.frames);
         break;
     }
@@ -404,7 +392,7 @@ int bl_pull(BlSession *s, int port, float *dst, int frames, double *heard)
         return 0;
     }
     int block = atomic_load(&s->in_block[port]);
-    int r = ar_pull(ring, dst, frames, block > 0 ? block : 256, now_ns());
+    int r = ar_pull(ring, dst, frames, block > 0 ? block : 256, mono_ns());
     if (heard && r)
         *heard = atomic_load(&s->in_heard[port]);
     return r;
@@ -433,13 +421,12 @@ BlSession *bl_start(const BlConfig *c, BlTransport t)
     sigaction(SIGUSR2, &sa, NULL);
     atomic_store(&s->running, 1);
     if (pthread_create(&s->rx_th, NULL, rx_loop, s) != 0) {
+        s->rx_th = 0; /* (no thread: bl_stop only closes the transport and frees) */
         bl_stop(s);
         return NULL;
     }
-    if (pthread_create(&s->tx_th, NULL, tx_loop, s) != 0) {
-        atomic_store(&s->tx_done, 1);
+    if (pthread_create(&s->tx_th, NULL, tx_loop, s) != 0)
         s->tx_th = 0;
-    }
     return s;
 }
 
@@ -450,9 +437,11 @@ void bl_stop(BlSession *s)
     atomic_store(&s->running, 0);
     sem_post(&s->wake);
     /* each thread may be blocked in its transport: a signal until it has seen running go to 0 */
-    for (int i = 0; i < 300 && !(atomic_load(&s->rx_done) && atomic_load(&s->tx_done)); i++) {
-        if (s->rx_th && !atomic_load(&s->rx_done)) pthread_kill(s->rx_th, SIGUSR2);
-        if (s->tx_th && !atomic_load(&s->tx_done)) pthread_kill(s->tx_th, SIGUSR2);
+    for (int i = 0; i < 300; i++) {
+        int rx = s->rx_th && !atomic_load(&s->rx_done), tx = s->tx_th && !atomic_load(&s->tx_done);
+        if (!rx && !tx) break;
+        if (rx) pthread_kill(s->rx_th, SIGUSR2);
+        if (tx) pthread_kill(s->tx_th, SIGUSR2);
         usleep(10000);
     }
     if (s->rx_th) pthread_join(s->rx_th, NULL);

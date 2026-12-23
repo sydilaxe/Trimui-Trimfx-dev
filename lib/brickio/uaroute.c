@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The routing page (part of brickio): see uaroute.h */
 #include "uaroute.h"
+#include "safefile.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -589,7 +590,8 @@ static int chan_tok(const char *s)
 int uar_save(const UarPage *p, const char *path)
 {
     if (!p || !p->r || !path) return 0;
-    FILE *f = fopen(path, "w");
+    SafeFile sf;
+    FILE *f = safe_open(&sf, path);
     if (!f) return 0;
     for (int m = 0; m < clampn(p->n); m++) {
         const UarLane *L = &p->r->l[m];
@@ -597,7 +599,7 @@ int uar_save(const UarPage *p, const char *path)
         fprintf(f, "%s=in:%s out:%s%s%s\n", p->lanes[m].name, in_tok(L->in, a, sizeof a), out_tok(L->out, b, sizeof b),
                 L->mono ? " mono" : "", L->keep ? " keep" : "");
     }
-    return fclose(f) == 0;
+    return safe_close(&sf, 0); /* (no flush: this runs on every step of a held button) */
 }
 
 static void parse_lane(UarLane *L, char *v)
