@@ -196,7 +196,7 @@ void ua_set_usb_midi(int on);
  * app ships no usb_f_uac2_bk.ko / usb_f_midi_bk.ko, or no device controller), else 0 off, 1 RECORD (the iPad records
  * the app's output, a copy: the interface keeps playing), 2 SAMPLE (the iPad's audio is the app's input, in place of
  * the interface's pair). MIDI both ways in either (the "Brick" MIDI port). The app's clock link is off while it's on,
- * and back after; off when the app ends (ua_stop) */
+ * and back after; off when the app ends (ua_stop, which leaves the link off: the app is closing) */
 int ua_ipad(void);
 void ua_set_ipad(int mode);
 void ua_cycle_ipad(int dir);
