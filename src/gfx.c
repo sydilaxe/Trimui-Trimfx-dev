@@ -190,8 +190,7 @@ void gfx_line(float x0, float y0, float x1, float y1, float t, uint32_t c)
         }
 }
 
-static int poly_alpha = 255;
-static void poly_fill(const float *xy, int n, uint32_t c, float period, float x0)
+void gfx_poly(const float *xy, int n, uint32_t c)
 {
     float ymin = 1e9f, ymax = -1e9f;
     for (int i = 0; i < n; i++)
@@ -215,44 +214,8 @@ static void poly_fill(const float *xy, int n, uint32_t c, float period, float x0
             }
         for (int a = 0; a + 1 < k; a += 2) {
             int xa = (int)ceilf(xs[a] - .5f), xb = (int)floorf(xs[a + 1] - .5f);
-            if (period <= 0.f) {
-                if (xb >= xa && poly_alpha >= 255)
-                    gfx_fill(xa, y, xb - xa + 1, 1, c);
-                else if (xb >= xa)
-                    gfx_fill_a(xa, y, xb - xa + 1, 1, c, poly_alpha);
-                continue;
-            }
-            /* vertical grooves, one pixel wide, every period from x0 */
-            float g = x0 + ceilf((xa - x0) / period) * period;
-            for (; g <= xb; g += period)
-                gfx_fill((int)g, y, 1, 1, c);
-        }
-    }
-}
-
-void gfx_poly(const float *xy, int n, uint32_t c) { poly_fill(xy, n, c, 0.f, 0.f); }
-void gfx_poly_grooves(const float *xy, int n, uint32_t c, float period, float x0) { poly_fill(xy, n, c, period, x0); }
-void gfx_poly_a(const float *xy, int n, uint32_t c, int alpha)
-{
-    poly_alpha = alpha;
-    poly_fill(xy, n, c, 0.f, 0.f);
-    poly_alpha = 255;
-}
-
-/* add light: each channel of c is added, saturating at full. All three
- * channels at once: halve both (dropping their lowest bit), add, and where
- * a channel overflows its top bit fill it with ones */
-void gfx_add(int x, int y, int w, int h, uint32_t c)
-{
-    if (!clip(&x, &y, &w, &h))
-        return;
-    uint32_t ch = (c & 0xfefefe) >> 1;
-    for (int j = y; j < y + h; j++) {
-        uint32_t *row = fb + j * SCREEN_W + x;
-        for (int i = 0; i < w; i++) {
-            uint32_t t = ((row[i] & 0xfefefe) >> 1) + ch;
-            uint32_t m = t & 0x808080;
-            row[i] = ((t << 1) & 0xfefefe) | ((m << 1) - (m >> 7));
+            if (xb >= xa)
+                gfx_fill(xa, y, xb - xa + 1, 1, c);
         }
     }
 }

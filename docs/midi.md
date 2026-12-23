@@ -87,6 +87,7 @@ The map is then kept in `midimap.txt` beside the app, one line per mapping, and 
 Actions: `PARAM` (value: parameter 0-7), `LEVEL` (`MIX` in an older map is read as LEVEL), `ALGO`, `ALGOSTEP` (value: -1 / 1), `BYPASS`,
 `FREEZE` (0 delay, 1 reverb, 2 both), `MASTER` (0 IN, 1 OUT, 2 DRY, 3 TEMPO), `ORDER` (-1 / 1),
 `PAGE` (-1 / 1), `PAGETO` (0-4), `PRESET` (-1 / 1), `SAVE`, `TAP`, `STICK` (0 matrix, 1 latch,
-2 hold), `JOG`. Modules: `TONE`, `MOD`, `DELAY`, `VERB`, `PAGE` (the one on screen), `CHAN`
+2 hold), `JOG`, `MORPH` (how far the board is along to MOTION's other preset; the template has it on CC 1, the
+modulation wheel). A program change (1-16, any channel) loads that slot; it isn't in the map. Modules: `TONE`, `MOD`, `DELAY`, `VERB`, `PAGE` (the one on screen), `CHAN`
 (by channel: 1 the one on screen, 2-5 TONE..REVERB), `-` for actions without one.
 **SETUP > MIDI MAP** (A) deletes `midimap.txt` and goes back to the template.

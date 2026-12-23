@@ -31,7 +31,8 @@ SHORT = 1600                           # characters: a chapter under this doesn'
 
 # the README's own screens, taken from this build instead (docs/ holds copies, which may be a version behind)
 README_SHOTS = {"docs/screen-board.png": "board_mod", "docs/screen-deep.png": "deep_mod",
-                "docs/screen-learn.png": "learn", "docs/screen-sticks.png": "sticks"}
+                "docs/screen-learn.png": "learn", "docs/screen-sticks.png": "sticks",
+                "docs/screen-motion.png": "motion"}
 # more screens, at the end of a section (by its heading's anchor), two to a row
 SECTION_SHOTS = {
     "the-pedalboard": [("board_verb", "REVERB selected: its X/Y pads below"),

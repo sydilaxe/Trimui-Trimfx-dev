@@ -59,6 +59,31 @@ pedal, and they sit on the sticks:
   let go. **LATCH** (the **L** toggle) drags the stored setting itself, which stays where you leave it.
 - **HOLD** (Y, or the **H** toggle) freezes the sticks where they are, so you can let go and keep the sound.
 
+## MOTION: movement without hands
+
+Three **modulators** (M1, M2, M3) move the sound by themselves, on their own page: F1 on MASTER, then L1. They keep
+time with the tempo, and with a MIDI clock when one leads.
+
+![The MOTION overlay: the morph and the three modulators](docs/screen-motion.png)
+
+| Row | What it does |
+|---|---|
+| **SHAPE** | SINE, TRIANGLE, RISE, FALL, SQUARE; **RANDOM** (a new value each cycle), **DRIFT** (a slow wander), **PATTERN** (eight steps that loop); **FOLLOW INPUT** (how loud you play). A gives RANDOM, DRIFT and PATTERN new numbers |
+| **RATE** | 4 bars to 1/8 triplet, on the beat, then 0.05 to 8 Hz, free. For FOLLOW INPUT it is how slowly it **lets go** |
+| **MOVES**, **DEPTH** | What it moves and how far, -100 % to +100 %; two of each. A on MOVES takes **the knob you last chose on the board**; ←→ steps through everything. A on DEPTH turns it round |
+
+Some to try: DRIFT on REVERB ROOM for a hall that never sits still; PATTERN on DELAY FEEDBACK; FOLLOW INPUT on REVERB
+LEVEL with a negative depth, so the reverb ducks while you play and swells when you stop.
+
+**MORPH** blends the whole board into another preset. **MORPH TO** picks its slot (an empty one plays its factory
+preset) and **MORPH** is how far along you are: knobs and levels glide, and algorithms, footswitches and the order change
+over half way. A on MORPH goes straight across. Put it on a stick (MATRIX mode, on the STICKS page), under a modulator,
+or on a keyboard's **modulation wheel** (CC 1).
+
+A knob that a modulator moves carries its tag (M1, M2, M3) on the board. All of it is saved with the preset.
+
+## On the screen
+
 On screen, the selected pedal's **two X/Y pads** sit under the board: a ring shows the stored
 setting, a dot shows where the sticks have taken it, and a line joins them. Every knob and
 slider on every pedal shows its stored value and its live one, so you see each effect's position
@@ -84,8 +109,8 @@ Each knob's pointer shows the live value. A punched dot on the metal marks the s
 a dot in the stick's colour appears while a stick moves it. The master box draws the **two
 joysticks** (gimbal, boot, the stick leaning where you push it) and names what they move.
 
-Devices, save / load / factory presets and the stick matrix are in two **overlays**. Open them
-from MASTER > SETUP or STICKS, or with HOME on the Brick Pro.
+Devices, save / load / factory presets, the stick matrix and MOTION are in three **overlays**. Open them
+from MASTER > SETUP or STICKS, or with HOME on the Brick Pro; L1 / R1 go from one to the next.
 
 | Button | Action |
 |---|---|
@@ -95,7 +120,7 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro.
 | A | The footswitch of the pedal you are on (bypass), at once, from any of its knobs. On MASTER rows: open SETUP / STICKS, save to the slot, flip a toggle |
 | F1 | The pop-up of where you are: the pedal's DEEP page, or SETUP on MASTER. Again: close it |
 | F2 | Jump to MASTER, and back to the knob you were on |
-| L1 / R1 | Previous / next pedal (then MASTER), staying on the same knob. In an overlay: switch between SETUP and STICKS, or the box on DEEP |
+| L1 / R1 | Previous / next pedal (then MASTER), staying on the same knob. In an overlay: switch between SETUP, STICKS and MOTION, or the box on DEEP |
 | B (in an overlay) | Close it. In the overlays ↑↓ choose a row and ←→ change it |
 | Y | HOLD the sticks |
 | L2 / R2 | L2 tapped on its own: the previous algorithm of the pedal (as L2 is let go). R2: the next one |
@@ -314,9 +339,9 @@ TRIPLE keeps all eleven of its own.
 ## Presets
 
 - **START** saves to the current slot (1-16) as `presets/slotNN.txt`, in plain text.
-- **MASTER > SLOT** (X / B) or a MIDI controller's MARKER < > steps through the slots. An empty slot plays one of the 8 factory presets: DREAM SEND,
+- **MASTER > SLOT** (X / B) or a MIDI controller's MARKER < > steps through the slots, and a **MIDI program change** (1-16, any channel) goes straight to one. An empty slot plays one of the 8 factory presets: DREAM SEND,
   ASCENSION, PS RITUAL, DUST TAPE, BLOOM CATHEDRAL, STATION CHANT, FULL WET CLOUD and MIRROR WORLD.
-- The whole state, including the stick matrix, is kept in `state.txt` and comes back at the next
+- The whole state, including the stick matrix and MOTION, is kept in `state.txt` and comes back at the next
   start.
 
 ## The speaker stays out of it

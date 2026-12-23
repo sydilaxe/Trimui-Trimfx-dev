@@ -62,9 +62,3 @@ int bi_event(const SDL_Event *e, BiEvent *out, int max);
 int bi_is_brickpro(void);
 /* 1 if running under MustardOS (/opt/muos exists) */
 int bi_is_mustardos(void);
-/* the kind of the first open controller that is read, or -1 */
-int bi_pad_kind(void);
-/* the side switch (FN switch, GPIO 243): 0 up, 1 down, -1 unreadable.
- * Exports the GPIO if nobody has; bi_switch_close unexports it again. */
-int bi_switch_read(void);
-void bi_switch_close(void);
