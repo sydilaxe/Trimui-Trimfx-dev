@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "../src/engine.h"
+#include "../src/motion.h"
 #include "../src/modules.h"
 
 static int fails, checks;
@@ -83,8 +84,87 @@ static float rms(const float *x, int frames)
     return (float)sqrt(a / (2.0 * frames));
 }
 
+/* the modulators and the morph (motion.h) */
+static void test_motion(void)
+{
+    static Sound s;
+    static Patch o;
+    patch_default(&s.a);
+    patch_factory(&s.b, 2);
+    motion_default(s.mo);
+    float v[NMOTION] = {1.f, 1.f, 1.f};
+    motion_render(&o, &s, v);
+    CHECK(!memcmp(&o, &s.a, sizeof o), "nothing aimed: the board as it is");
+
+    for (int i = 0; i < NTARGET; i++) CHECK(index_of(target_of(i)) == i && target_ok(target_of(i)), "target %d there and back", i);
+
+    /* the shapes stay within -1..1, and the random ones say the same again */
+    for (int sh = 0; sh < NSHAPE; sh++) {
+        Motion m = {sh, 0, 42, {{-1, 0, 0}, {-1, 0, 0}}};
+        float lo = 9, hi = -9;
+        int same = 1;
+        for (int i = 0; i < 4000; i++) {
+            float x = motion_shape(&m, i * 0.0137);
+            lo = fminf(lo, x), hi = fmaxf(hi, x);
+            same &= x == motion_shape(&m, i * 0.0137);
+        }
+        CHECK(lo >= -1.0001f && hi <= 1.0001f && same, "%s within -1..1 (%.2f %.2f)", SHAPE_NAME[sh], lo, hi);
+        if (sh != SH_FOLLOW) CHECK(hi - lo > 1.f, "%s moves", SHAPE_NAME[sh]);
+    }
+    Motion pat = {SH_PATTERN, 0, 9, {{-1, 0, 0}, {-1, 0, 0}}};
+    CHECK(motion_shape(&pat, 0.3) == motion_shape(&pat, 5.3), "PATTERN loops");
+
+    /* a target moves by its depth and stops at the ends */
+    s.mo[0].to[0] = (Target){M_VERB, 0, 0.3f};
+    s.mo[0].to[1] = (Target){M_VERB, -1, -5.f};
+    float was = s.a.m[M_VERB].p[s.a.m[M_VERB].algo][0];
+    motion_render(&o, &s, v);
+    CHECK(fabsf(o.m[M_VERB].p[o.m[M_VERB].algo][0] - fminf(1.f, was + 0.3f)) < 1e-6f && o.m[M_VERB].mix == 0.f, "a target moved, within 0..1");
+
+    /* the morph: A at 0, B at 1 but for the tempo; algorithms change half way */
+    motion_default(s.mo);
+    s.has_b = 1, s.morph = 1.f, s.a.bpm = 77.f;
+    motion_render(&o, &s, v);
+    int same = o.bpm == 77.f && o.order == s.b.order && o.out_db == s.b.out_db;
+    for (int m = 0; m < NMOD; m++) {
+        int a = s.b.m[m].algo;
+        same &= o.m[m].algo == a && o.m[m].mix == s.b.m[m].mix && !memcmp(o.m[m].p[a], s.b.m[m].p[a], sizeof o.m[m].p[a]);
+    }
+    CHECK(same, "the morph at 1 is B");
+    s.morph = 0.4f;
+    motion_render(&o, &s, v);
+    same = 1;
+    for (int m = 0; m < NMOD; m++) same &= o.m[m].algo == s.a.m[m].algo;
+    CHECK(same, "before half way: A's algorithms");
+    s.mo[1].to[0] = (Target){TGT_MORPH, 0, 0.6f};
+    CHECK(motion_render(&o, &s, v) == 1.f && o.m[M_VERB].algo == s.b.m[M_VERB].algo, "a modulator moves the morph");
+
+    /* time: the block size makes no difference, and a followed clock's beat sets the phase */
+    static MotionState st, st2;
+    motion_default(s.mo);
+    s.mo[0].rate = 13; /* 1 Hz */
+    for (int i = 0; i < 48000 * 4; i += 64) motion_step(&st, &s, NULL, 0, 64);
+    for (int i = 0; i < 48000 * 4; i += 480) motion_step(&st2, &s, NULL, 0, 480);
+    CHECK(fabs(st.pos[0] - 4.0) < 0.01 && fabs(st2.pos[0] - 4.0) < 0.01, "1 Hz for 4 s: 4 cycles (%.3f, %.3f)", st.pos[0], st2.pos[0]);
+    s.mo[0].rate = 4; /* 1/4 */
+    s.a.pos16 = 6.0;  /* a beat and a half */
+    motion_step(&st, &s, NULL, 0, 64);
+    CHECK(st.pos[0] == 1.5, "on the clock's beat");
+    s.a.pos16 = -1.0;
+
+    /* FOLLOW: up at once with the input, down after it */
+    static float loud[2 * 256];
+    for (int i = 0; i < 512; i++) loud[i] = 0.5f;
+    s.mo[2] = (Motion){SH_FOLLOW, 6, 1, {{-1, 0, 0}, {-1, 0, 0}}};
+    for (int i = 0; i < 40; i++) motion_step(&st, &s, loud, 2, 256);
+    float up = st.out[2];
+    for (int i = 0; i < 400; i++) motion_step(&st, &s, NULL, 0, 256);
+    CHECK(up > 0.8f && st.out[2] < 0.05f, "FOLLOW: %.2f while it plays, %.2f after", up, st.out[2]);
+}
+
 int main(int argc, char **argv)
 {
+    test_motion();
     const char *wavdir = argc > 2 && !strcmp(argv[1], "-w") ? argv[2] : NULL;
     Engine *e = engine_new();
     CHECK(e != NULL, "engine made");

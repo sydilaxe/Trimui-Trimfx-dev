@@ -32,9 +32,10 @@
 
 #include "brick_input.h"
 #include "dsp.h"
-#include "engine.h"
+#include "preset.h"
 #include "gfx.h"
 #include "mcbeat.h"
+#include "safefile.h"
 #include "mclockio.h"
 #include "midi.h"
 #include "usbaudio.h"
@@ -59,14 +60,17 @@ static int env_int(const char *n, int def)
 }
 
 /* ================================================================ the patch, shared with the audio thread */
-/* the UI owns `base` (what is stored) and builds `live` (base + the sticks) each frame, then
- * publishes it under a sequence lock; the audio thread copies it at the start of each buffer */
+/* the UI owns `base` (what is stored) and builds `sound` each frame: base and the board the morph goes to, both moved
+ * by the sticks, with the modulators. It publishes that under a sequence lock; the audio thread copies it at the start
+ * of each buffer and moves it on (motion.h). `live` is what the audio thread last made of it, for the screen */
 static Patch base, live;
-static Patch pub;
+static Sound sound, pub;
+static _Atomic float mo_now[NMOTION]; /* the modulators, from the audio thread */
+static float morph_now;               /* ... and the morph as they move it */
 static atomic_uint pub_seq;
 static char patch_name[48] = "INIT";
 
-static void publish(const Patch *p)
+static void publish(const Sound *p)
 {
     unsigned a = atomic_load_explicit(&pub_seq, memory_order_relaxed);
     atomic_store_explicit(&pub_seq, a + 1, memory_order_relaxed); /* odd: writing */
@@ -75,10 +79,10 @@ static void publish(const Patch *p)
     atomic_store_explicit(&pub_seq, a + 2, memory_order_release);
 }
 
-/* 1 with the newest patch in *into; 0 (and *into as it was) if the UI was writing it: the last one stands */
-static int take(Patch *into)
+/* 1 with the newest sound in *into; 0 (and *into as it was) if the UI was writing it: the last one stands */
+static int take(Sound *into)
 {
-    Patch t;
+    static Sound t; /* (the audio thread only) */
     for (int tries = 0; tries < 3; tries++) {
         unsigned a = atomic_load_explicit(&pub_seq, memory_order_acquire);
         if (a & 1) continue;
@@ -134,6 +138,8 @@ static void route_eng(const UarRouting *r, const UarPlan *pl, EngRoute *er)
 static void process_mc(const float *in, int in_ch, float *out, int out_ch, int frames, int have_input, void *ud)
 {
     (void)ud;
+    static Sound snd;
+    static MotionState motion;
     static Patch p;
     static int have_p;
     static UarFollow fol;                          /* the routing: dips to 0 around a change */
@@ -143,9 +149,14 @@ static void process_mc(const float *in, int in_ch, float *out, int out_ch, int f
     if (frames > 4096) frames = 4096;
     if (out_ch < 1) return;
     uint64_t t0 = perf_audio_begin(frames);
-    if (take(&p)) have_p = 1;
-    p.pos16 = mcb_block(frames, 48000); /* a followed clock's beat at this block (-1: none, LFOs run free) */
+    if (take(&snd)) have_p = 1;
+    snd.a.pos16 = mcb_block(frames, 48000); /* a followed clock's beat at this block (-1: none, LFOs run free) */
     if (!have_input || in_ch < 1) in = NULL, in_ch = 0;
+    if (have_p) {
+        motion_step(&motion, &snd, in, in_ch, frames);
+        motion_render(&p, &snd, motion.out);
+        for (int k = 0; k < NMOTION; k++) atomic_store_explicit(&mo_now[k], motion.out[k], memory_order_relaxed);
+    }
     float g0, gain;
     uar_follow(&fol, &rt_box, frames, 48000, &g0, &gain);
     int O[NMOD] = {M_TONE};
@@ -210,100 +221,50 @@ static void midi_wake(void)
 static char app_dir[512] = ".";
 static int preset_slot = 0; /* 0..15 */
 
-/* the sticks, part of a preset */
-enum { AX_LX, AX_LY, AX_RX, AX_RY, NAX };
-typedef struct { int mod, param; float depth; } Target; /* param -1 = mix; mod -1 = none */
+/* the sticks, the modulators and the morph, part of a preset (preset.h) */
 static Target matrix[NAX][2];
 static int stick_matrix = 0; /* 0 FOCUS, 1 MATRIX */
 static int stick_latch = 0;  /* 0 SPRING (offsets), 1 LATCH (drag the setting) */
-
-static void matrix_default(void)
-{
-    static const Target D[NAX][2] = {
-        {{M_MOD, 0, 1.f}, {M_TONE, 0, 0.5f}},
-        {{M_DELAY, 1, 0.8f}, {M_MOD, 1, 0.6f}},
-        {{M_DELAY, 0, 1.f}, {M_VERB, 3, 0.6f}},
-        {{M_VERB, 0, 1.f}, {M_VERB, -1, 0.5f}},
-    };
-    memcpy(matrix, D, sizeof matrix);
-}
+static Motion mo[NMOTION];
+static float morph_at;       /* 0 the board .. 1 the morph's slot */
+static int morph_to = -1;    /* that slot; -1 off */
+static Patch board_b;        /* what is in it */
+static char board_b_name[48];
 
 /* v in 0..n-1, wrapping both ways */
 static int wrap(int v, int n) { return ((v % n) + n) % n; }
 
-/* a file the user keeps is written beside the old one and takes its place only once all of it is on the card:
- * a full card leaves the old one whole. save_end: 0 done, -1 it couldn't be written */
-static FILE *save_begin(const char *path, char *tmp, size_t n)
+/* the board as it is, as a preset, and a preset onto the board */
+static void gather(Preset *p)
 {
-    snprintf(tmp, n, "%s.tmp", path);
-    return fopen(tmp, "w");
+    memset(p, 0, sizeof *p);
+    snprintf(p->name, sizeof p->name, "%s", patch_name);
+    p->patch = base;
+    memcpy(p->matrix, matrix, sizeof matrix);
+    p->stick_matrix = stick_matrix, p->stick_latch = stick_latch;
+    p->morph_to = morph_to, p->morph = morph_at;
+    memcpy(p->mo, mo, sizeof mo);
 }
-static int save_end(FILE *f, const char *tmp, const char *path)
+static void morph_slot(int slot);
+static void adopt(const Preset *p)
 {
-    int ok = fflush(f) == 0 && !ferror(f) && fsync(fileno(f)) == 0;
-    ok &= fclose(f) == 0;
-    if (ok && rename(tmp, path) == 0) return 0;
-    unlink(tmp);
-    return -1;
+    snprintf(patch_name, sizeof patch_name, "%s", p->name);
+    base = p->patch;
+    memcpy(matrix, p->matrix, sizeof matrix);
+    stick_matrix = p->stick_matrix, stick_latch = p->stick_latch;
+    memcpy(mo, p->mo, sizeof mo);
+    morph_at = p->morph;
+    morph_slot(p->morph_to);
 }
-
-static int save_patch(const char *path, const Patch *p)
+/* a factory preset onto the board: the sticks' mode stays */
+static const char *adopt_factory(int k)
 {
-    char tmp[620];
-    FILE *f = save_begin(path, tmp, sizeof tmp);
-    if (!f) return -1;
-    fprintf(f, "# TrimFX %s\nname=%s\n", TFX_VERSION, patch_name);
-    fprintf(f, "in_db=%g\nout_db=%g\ndry=%g\nbpm=%g\norder=%d\nroute=%d\n", p->in_db, p->out_db, p->dry, p->bpm, p->order, p->route);
-    for (int m = 0; m < NMOD; m++) {
-        fprintf(f, "m%d.algo=%d\nm%d.bypass=%d\nm%d.mix=%g\n", m, p->m[m].algo, m, p->m[m].bypass, m, p->m[m].mix);
-        for (int a = 0; a < eng_info(m)->nalgo; a++)
-            for (int k = 0; k < NPARAM; k++) fprintf(f, "m%d.p%d.%d=%g\n", m, a, k, p->m[m].p[a][k]);
-    }
-    fprintf(f, "sticks.matrix=%d\nsticks.latch=%d\n", stick_matrix, stick_latch);
-    for (int a = 0; a < NAX; a++)
-        for (int s = 0; s < 2; s++)
-            fprintf(f, "x%d.%d=%d,%d,%g\n", a, s, matrix[a][s].mod, matrix[a][s].param, matrix[a][s].depth);
-    return save_end(f, tmp, path);
-}
-
-static int load_patch(const char *path, Patch *p)
-{
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    patch_default(p);
-    matrix_default();
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        char *eq = strchr(line, '=');
-        if (!eq || line[0] == '#') continue;
-        *eq = 0;
-        char *k = line, *v = eq + 1;
-        v[strcspn(v, "\r\n")] = 0;
-        int m, a, i, s;
-        if (!strcmp(k, "name")) snprintf(patch_name, sizeof patch_name, "%s", v);
-        else if (!strcmp(k, "in_db")) p->in_db = clampf(strtof(v, NULL), -24.f, 24.f);
-        else if (!strcmp(k, "out_db")) p->out_db = clampf(strtof(v, NULL), -24.f, 24.f);
-        else if (!strcmp(k, "dry")) p->dry = clampf(strtof(v, NULL), 0.f, 1.f);
-        else if (!strcmp(k, "bpm")) p->bpm = strtof(v, NULL);
-        else if (!strcmp(k, "order")) p->order = wrap(atoi(v), NORDER);
-        else if (!strcmp(k, "route")) p->route = atoi(v) == ROUTE_SEND ? ROUTE_SEND : ROUTE_SERIES;
-        else if (!strcmp(k, "sticks.matrix")) stick_matrix = atoi(v) != 0;
-        else if (!strcmp(k, "sticks.latch")) stick_latch = atoi(v) != 0;
-        else if (sscanf(k, "m%d.p%d.%d", &m, &a, &i) == 3) {
-            if (m >= 0 && m < NMOD && a >= 0 && a < MAXALGO && i >= 0 && i < NPARAM) p->m[m].p[a][i] = clampf(strtof(v, NULL), 0.f, 1.f);
-        } else if (sscanf(k, "m%d.%*s", &m) == 1 && m >= 0 && m < NMOD) {
-            if (strstr(k, ".algo")) p->m[m].algo = wrap(atoi(v), eng_info(m)->nalgo);
-            else if (strstr(k, ".bypass")) p->m[m].bypass = atoi(v) != 0;
-            else if (strstr(k, ".mix")) p->m[m].mix = clampf(strtof(v, NULL), 0.f, 1.f);
-        } else if (sscanf(k, "x%d.%d", &a, &s) == 2 && a >= 0 && a < NAX && s >= 0 && s < 2) {
-            Target t = {-1, 0, 0.f};
-            if (sscanf(v, "%d,%d,%f", &t.mod, &t.param, &t.depth) == 3 && t.mod >= -1 && t.mod < NMOD && t.param >= -1 && t.param < NPARAM)
-                t.depth = clampf(t.depth, -1.f, 1.f), matrix[a][s] = t;
-        }
-    }
-    fclose(f);
-    if (p->bpm < 40.f || p->bpm > 240.f) p->bpm = 100.f;
-    return 0;
+    Preset p;
+    preset_default(&p);
+    snprintf(p.name, sizeof p.name, "%s", patch_factory(&p.patch, k));
+    p.stick_matrix = stick_matrix, p.stick_latch = stick_latch;
+    adopt(&p);
+    return patch_name;
 }
 
 static void slot_path(char *out, int n, int slot) { snprintf(out, n, "%s/presets/slot%02d.txt", app_dir, slot + 1); }
@@ -312,9 +273,23 @@ static int save_state(void)
 {
     char path[600];
     state_path(path, sizeof path);
-    int rc = save_patch(path, &base);
+    Preset p;
+    gather(&p);
+    int rc = preset_write(path, &p);
     if (rc) perf_log("SAVE", "couldn't write %s: is the card full, or read-only?", path);
     return rc;
+}
+
+/* what the morph goes to: slot 0-15 as it is on the card (or the factory preset an empty one plays), -1 nothing */
+static void morph_slot(int slot)
+{
+    morph_to = slot;
+    if (slot < 0) return;
+    char path[600];
+    slot_path(path, sizeof path, slot);
+    Preset p;
+    if (preset_read(path, &p) == 0) board_b = p.patch, snprintf(board_b_name, sizeof board_b_name, "%s", p.name);
+    else snprintf(board_b_name, sizeof board_b_name, "%s", patch_factory(&board_b, slot % NFACTORY));
 }
 
 static SDL_Surface *surf;
@@ -328,10 +303,13 @@ enum { COL_TONE, COL_MOD, COL_DELAY, COL_VERB, COL_MASTER, NCOL };
 enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_MIX, NPROW };
 enum { MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
 #define MR_TOGS NMROW /* after the list: the sticks' three toggles, M L H (tog_sel picks one) */
-enum { OV_NONE, OV_SETUP, OV_STICKS, OV_DEEP, OV_ROUTING, NOV };
+enum { OV_NONE, OV_SETUP, OV_STICKS, OV_MOTION, OV_DEEP, OV_ROUTING, NOV };
 /* the sound devices, buffer and latency test are on brickio's audio pop-up (hold MENU, or A on AUDIO) */
 enum { SR_AUDIO, SR_SAVE, SR_LOAD, SR_FACTORY, SR_MIDI, SR_MIDIMAP, SR_CLOCK, SR_UPDATE, SR_LOG, SR_INIT, NSROW };
 #define NXROW (3 + NAX * 2 * 2)
+/* MOTION: the morph's two rows, then six a modulator */
+enum { MO_SHAPE, MO_RATE, MO_TO1, MO_DEPTH1, MO_TO2, MO_DEPTH2, NMOROW };
+#define NMRROW (2 + NMOTION * NMOROW)
 static int col = COL_MOD, focus_mod = M_MOD;
 static int sel[NCOL] = {R_K1, R_K1, R_K1, R_K1, MR_IN};
 static int overlay, ov_sel[NOV], ov_scroll[NOV];
@@ -388,41 +366,41 @@ static int axis_targets(int ax, Target out[2])
     return n;
 }
 
-static float *target_ptr(Patch *p, Target t)
+/* a target moved by d, on the board and on what the morph goes to alike */
+static void nudge(Sound *s, Target t, float d)
 {
-    if (t.mod < 0 || t.mod >= NMOD) return NULL;
-    if (t.param < 0) return &p->m[t.mod].mix;
-    return &p->m[t.mod].p[p->m[t.mod].algo][t.param];
+    if (t.mod == TGT_MORPH) { s->morph = clampf(s->morph + d, 0.f, 1.f); return; }
+    float *a = target_ptr(&s->a, t), *b = target_ptr(&s->b, t);
+    if (a) *a = clampf(*a + d, 0.f, 1.f), *b = clampf(*b + d, 0.f, 1.f);
 }
 
-/* live = base, moved by the sticks (SPRING: an offset while held; LATCH: the setting itself is dragged) */
+/* sound = the board, moved by the sticks (SPRING: an offset while held; LATCH: the setting itself is dragged) */
 static void build_live(float dt)
 {
     float a[NAX];
     axes(a);
-    if (stick_latch && !hold_on) {
-        for (int ax = 0; ax < NAX; ax++) {
-            if (fabsf(a[ax]) < 0.02f) continue;
-            Target t[2];
-            int n = axis_targets(ax, t);
-            for (int k = 0; k < n; k++) {
-                float *v = target_ptr(&base, t[k]);
-                if (v) *v = clampf(*v + a[ax] * t[k].depth * dt * 0.6f, 0.f, 1.f);
-            }
-            changed();
-        }
-    }
-    live = base;
-    if (!stick_latch || hold_on) {
-        for (int ax = 0; ax < NAX; ax++) {
-            Target t[2];
-            int n = axis_targets(ax, t);
-            for (int k = 0; k < n; k++) {
-                float *v = target_ptr(&live, t[k]);
-                if (v) *v = clampf(*v + a[ax] * t[k].depth, 0.f, 1.f);
+    int drag = stick_latch && !hold_on;
+    if (!drag) sound.a = base, sound.b = board_b, sound.morph = morph_at;
+    for (int ax = 0; ax < NAX; ax++) {
+        if (drag && fabsf(a[ax]) < 0.02f) continue;
+        Target t[2];
+        int n = axis_targets(ax, t);
+        for (int k = 0; k < n; k++) {
+            float d = a[ax] * t[k].depth;
+            if (!drag) nudge(&sound, t[k], d);
+            else {
+                float *v = t[k].mod == TGT_MORPH ? &morph_at : target_ptr(&base, t[k]);
+                if (v) *v = clampf(*v + d * dt * 0.6f, 0.f, 1.f);
             }
         }
+        if (drag) changed();
     }
+    if (drag) sound.a = base, sound.b = board_b, sound.morph = morph_at;
+    sound.has_b = morph_to >= 0;
+    memcpy(sound.mo, mo, sizeof mo);
+    float v[NMOTION];
+    for (int k = 0; k < NMOTION; k++) v[k] = atomic_load_explicit(&mo_now[k], memory_order_relaxed);
+    morph_now = motion_render(&live, &sound, v);
 }
 
 static int param_used(int m, int k)
@@ -466,22 +444,20 @@ static int deep_rows(int m, int idx[NDEEP])
     return n;
 }
 
-/* the targets a matrix slot can take: NONE, then per module LEVEL, P1..P8 */
-#define NTARGET (1 + NMOD * (1 + NPARAM))
-static Target target_of(int i)
+/* the target dir on, past the parameters the running algorithm hasn't; its depth stays */
+static void target_step(Target *t, int dir)
 {
-    if (i <= 0) return (Target){-1, 0, 0.f};
-    i--;
-    return (Target){i / (1 + NPARAM), i % (1 + NPARAM) - 1, 0.f};
-}
-static int index_of(Target t)
-{
-    if (t.mod < 0) return 0;
-    return 1 + t.mod * (1 + NPARAM) + t.param + 1;
+    int i = index_of(*t);
+    Target n;
+    do i = wrap(i + dir, NTARGET), n = target_of(i);
+    while (n.mod >= 0 && n.mod < NMOD && n.param >= 0 && !param_used(n.mod, n.param));
+    n.depth = t->depth == 0.f ? 0.5f : t->depth;
+    *t = n;
 }
 static void target_name(Target t, char *o, int n)
 {
     if (t.mod < 0) { snprintf(o, n, "NONE"); return; }
+    if (t.mod == TGT_MORPH) { snprintf(o, n, "MORPH"); return; }
     const ModInfo *mi = eng_info(t.mod);
     if (t.param < 0) snprintf(o, n, "%s LEVEL", mi->name);
     else {
@@ -494,8 +470,8 @@ static void load_slot(int slot)
 {
     char path[600];
     slot_path(path, sizeof path, slot);
-    Patch p;
-    if (load_patch(path, &p) == 0) { base = p; toast("LOADED SLOT %d: %s", slot + 1, patch_name); changed(); }
+    Preset p;
+    if (preset_read(path, &p) == 0) { adopt(&p); toast("LOADED SLOT %d: %s", slot + 1, patch_name); changed(); }
     else toast("SLOT %d IS EMPTY", slot + 1);
 }
 
@@ -506,7 +482,12 @@ static void save_slot(int slot)
     mkdir(path, 0755);
     slot_path(path, sizeof path, slot);
     if (!strcmp(patch_name, "INIT") || !*patch_name) snprintf(patch_name, sizeof patch_name, "SLOT %d", slot + 1);
-    if (save_patch(path, &base) == 0) toast("SAVED TO SLOT %d", slot + 1);
+    Preset p;
+    gather(&p);
+    if (preset_write(path, &p) == 0) {
+        toast("SAVED TO SLOT %d", slot + 1);
+        if (slot == morph_to) morph_slot(slot); /* (the morph goes to what is there now) */
+    }
     else toast("SLOT %d NOT SAVED: CARD FULL?", slot + 1), perf_log("SAVE", "couldn't write %s", path);
 }
 
@@ -527,10 +508,7 @@ static void tap_tempo(void)
 
 static void load_factory(int k, const char *from)
 {
-    const char *nm = patch_factory(&base, k);
-    snprintf(patch_name, sizeof patch_name, "%s", nm);
-    matrix_default();
-    toast("%s: %s", from, nm);
+    toast("%s: %s", from, adopt_factory(k));
     changed();
 }
 
@@ -578,6 +556,7 @@ static int rows_now(void)
 {
     if (overlay == OV_SETUP) return NSROW;
     if (overlay == OV_STICKS) return NXROW;
+    if (overlay == OV_MOTION) return NMRROW;
     if (overlay == OV_ROUTING) return 1; /* (the page keeps its own) */
     if (overlay == OV_DEEP) { int idx[NDEEP], n = deep_rows(col, idx); return n ? n : 1; }
     return col == COL_MASTER ? NMROW + 1 : NPROW;
@@ -640,7 +619,7 @@ static void stick_toggle(int which, int v)
 static int init_armed;
 /* what a MIDI mapping does (see the MIDI section) */
 enum { MA_PARAM, MA_MIX, MA_ALGO, MA_ALGOSTEP, MA_BYPASS, MA_FREEZE, MA_MASTER, MA_ORDER, MA_PAGE, MA_PAGETO,
-       MA_PRESET, MA_SAVE, MA_TAP, MA_STICK, MA_JOG, MA_N };
+       MA_PRESET, MA_SAVE, MA_TAP, MA_STICK, MA_JOG, MA_MORPH, MA_N };
 static void update_row_a(void);
 static int midi_learn;      /* MIDI LEARN: on until B (or SELECT held) */
 static int learn_custom;    /* 1: a button chose the target (footswitch, freeze...), not the board */
@@ -666,10 +645,12 @@ static int clock_mode = CLK_FOLLOW;
 static void clock_path(char *out, int n) { snprintf(out, n, "%s/midiclock.txt", app_dir); }
 static void clock_save(void)
 {
-    char path[600], tmp[620];
+    char path[600];
     clock_path(path, sizeof path);
-    FILE *f = save_begin(path, tmp, sizeof tmp);
-    if (f) fprintf(f, "clock=%s\n", CLK_N[clock_mode]), save_end(f, tmp, path);
+    SafeFile sf;
+    FILE *f = safe_open(&sf, path);
+    if (f) fprintf(f, "clock=%s\n", CLK_N[clock_mode]);
+    safe_close(&sf, 1);
 }
 static void clock_load(void)
 {
@@ -802,17 +783,28 @@ static void adjust(int dir, int big)
         int r = ov_sel[OV_STICKS];
         if (r == 0) stick_matrix ^= 1;
         else if (r == 1) stick_latch ^= 1;
-        else if (r == 2) { matrix_default(); toast("MATRIX RESET"); }
+        else if (r == 2) { matrix_defaults(matrix); toast("MATRIX RESET"); }
         else {
             int q = r - 3, ax = q / 4, s = (q / 2) % 2, isdepth = q & 1;
             Target *t = &matrix[ax][s];
             if (isdepth) t->depth = clampf(t->depth + dir * (big ? 0.1f : 0.05f), -1.f, 1.f);
-            else {
-                float d = t->depth;
-                Target nt = target_of((index_of(*t) + dir + NTARGET) % NTARGET);
-                nt.depth = d == 0.f ? 1.f : d;
-                *t = nt;
-            }
+            else target_step(t, dir);
+        }
+        changed();
+        return;
+    }
+    if (overlay == OV_MOTION) {
+        int r = ov_sel[OV_MOTION];
+        if (r == 0) morph_slot(wrap(morph_to + 1 + dir, 17) - 1);
+        else if (r == 1) morph_at = clampf(morph_at + dir * step, 0.f, 1.f);
+        else {
+            Motion *m = &mo[(r - 2) / NMOROW];
+            int f = (r - 2) % NMOROW;
+            Target *t = &m->to[f >= MO_TO2];
+            if (f == MO_SHAPE) m->shape = wrap(m->shape + dir, NSHAPE);
+            else if (f == MO_RATE) m->rate = (int)clampf((float)(m->rate + dir), 0.f, NRATE - 1);
+            else if (f == MO_TO1 || f == MO_TO2) target_step(t, dir);
+            else t->depth = clampf(t->depth + dir * (fine_now ? 0.01f : 0.05f), -1.f, 1.f);
         }
         changed();
         return;
@@ -850,6 +842,38 @@ static void adjust(int dir, int big)
 
 static void open_deep(void) { overlay = OV_DEEP; ov_sel[OV_DEEP] = 0; ov_scroll[OV_DEEP] = 0; }
 
+/* A on a target: the knob last chosen on the board */
+static void target_from_board(Target *t)
+{
+    int m = col < COL_MASTER ? col : ret_col, r = sel[m];
+    char nm[64];
+    if (r == R_ALGO || (r != R_MIX && !param_used(m, r - R_K1))) { toast("CHOOSE A KNOB ON THE BOARD FIRST"); return; }
+    t->mod = m, t->param = r == R_MIX ? -1 : r - R_K1;
+    if (t->depth == 0.f) t->depth = 0.5f;
+    target_name(*t, nm, sizeof nm);
+    toast("MOVES %s", nm);
+    changed();
+}
+static void press_a_motion(void)
+{
+    int r = ov_sel[OV_MOTION];
+    if (r == 0) { morph_slot(morph_to < 0 ? preset_slot : -1); changed(); return; }
+    if (r == 1) { morph_at = morph_at < 0.5f ? 1.f : 0.f; changed(); return; }
+    Motion *m = &mo[(r - 2) / NMOROW];
+    switch ((r - 2) % NMOROW) {
+    case MO_TO1: target_from_board(&m->to[0]); return;
+    case MO_TO2: target_from_board(&m->to[1]); return;
+    case MO_DEPTH1: m->to[0].depth = -m->to[0].depth; break;
+    case MO_DEPTH2: m->to[1].depth = -m->to[1].depth; break;
+    default: /* new numbers for the shapes that have them */
+        if (m->shape < SH_RANDOM || m->shape == SH_FOLLOW) return;
+        m->seed = m->seed * 1664525u + 1013904223u;
+        toast("NEW %s", SHAPE_NAME[m->shape]);
+        break;
+    }
+    changed();
+}
+
 static void press_a(void)
 {
     if (overlay == OV_SETUP) {
@@ -872,7 +896,15 @@ static void press_a(void)
             toast("MIDI MAP: THE TRIMFX TEMPLATE");
         } return;
         case SR_INIT:
-            if (init_armed) { patch_default(&base); matrix_default(); snprintf(patch_name, sizeof patch_name, "INIT"); toast("ALL BACK TO INIT"); init_armed = 0; changed(); return; }
+            if (init_armed) {
+                Preset p;
+                preset_default(&p);
+                adopt(&p);
+                toast("ALL BACK TO INIT");
+                init_armed = 0;
+                changed();
+                return;
+            }
             init_armed = 1;
             toast("PRESS A AGAIN TO RESET EVERYTHING");
             return;
@@ -880,7 +912,14 @@ static void press_a(void)
         return;
     }
     if (overlay == OV_ROUTING) { uar_page_button(&rpage, UAP_A); return; }
-    if (overlay == OV_STICKS) { adjust(1, 0); return; }
+    if (overlay == OV_MOTION) { press_a_motion(); return; }
+    if (overlay == OV_STICKS) {
+        int k = ov_sel[OV_STICKS] - 3;
+        if (k < 0) adjust(1, 0);
+        else if (k & 1) matrix[k / 4][k / 2 % 2].depth *= -1.f, changed();
+        else target_from_board(&matrix[k / 4][k / 2 % 2]);
+        return;
+    }
     if (overlay == OV_DEEP) { /* A: back to the default */
         int idx[NDEEP], nd = deep_rows(col, idx);
         if (!nd) return;
@@ -1112,7 +1151,7 @@ static void button(BiButton b, int down)
     case BI_L1: case BI_R1: /* a whole pedal at a time, on the same knob */
         if (overlay == OV_DEEP) { set_col((col + (b == BI_R1 ? 1 : -1) + NMOD) % NMOD); ov_sel[OV_DEEP] = 0; }
         else if (overlay == OV_ROUTING) break;
-        else if (overlay) overlay = overlay == OV_SETUP ? OV_STICKS : OV_SETUP;
+        else if (overlay) overlay = OV_SETUP + wrap(overlay - OV_SETUP + (b == BI_R1 ? 1 : -1), 3); /* SETUP, STICKS, MOTION */
         else {
             int from = col, s = sel[col];
             set_col(col + (b == BI_R1 ? 1 : -1));
@@ -1151,7 +1190,7 @@ static void button(BiButton b, int down)
  * note on which channel does what. midimap.txt in the app folder, if there,
  * replaces the built-in template. */
 static const char *const MA_NAME[MA_N] = {"PARAM", "LEVEL", "ALGO", "ALGOSTEP", "BYPASS", "FREEZE", "MASTER", "ORDER",
-                                          "PAGE", "PAGETO", "PRESET", "SAVE", "TAP", "STICK", "JOG"};
+                                          "PAGE", "PAGETO", "PRESET", "SAVE", "TAP", "STICK", "JOG", "MORPH"};
 #define MM_PAGE (-1)  /* the module on screen */
 #define MM_CHAN (-2)  /* by channel: 1 = the module on screen, 2..5 = TONE, MOD, DELAY, REVERB */
 static const char *const MM_NAME[NMOD + 2] = {"CHAN", "PAGE", "TONE", "MOD", "DELAY", "VERB"}; /* [mod + 2] */
@@ -1187,6 +1226,7 @@ static void midimap_default(void)
     MAP(-1, 89, MA_FREEZE, 0, 2); MAP(-1, 90, MA_BYPASS, MM_PAGE, 0);            /* PLAY: freeze both, STOP: footswitch */
     MAP(-1, 91, MA_SAVE, 0, 0);                                                  /* REC */
     MAP(-1, 92, MA_JOG, 0, 0);                                                   /* the jog wheel */
+    MAP(-1, 1, MA_MORPH, 0, 0);                                                  /* a keyboard's modulation wheel */
 #undef MAP
 }
 
@@ -1194,9 +1234,10 @@ static void midimap_path(char *out, int n) { snprintf(out, n, "%s/midimap.txt", 
 
 static int midimap_save(void)
 {
-    char path[600], tmp[620];
+    char path[600];
     midimap_path(path, sizeof path);
-    FILE *f = save_begin(path, tmp, sizeof tmp);
+    SafeFile sf;
+    FILE *f = safe_open(&sf, path);
     if (!f) return -1;
     fprintf(f, "# TrimFX MIDI map: channel (1-16 or *), cc<n> or note<n>, action, module, value. See docs/midi.md.\n");
     for (int i = 0; i < nmap; i++) {
@@ -1205,7 +1246,7 @@ static int midimap_save(void)
         if (m->ch < 0) snprintf(ch, sizeof ch, "*"); else snprintf(ch, sizeof ch, "%d", m->ch + 1);
         fprintf(f, "%s %s%d %s %s %d\n", ch, m->note ? "note" : "cc", m->num, MA_NAME[(int)m->act], uses_mod(m->act) ? MM_NAME[m->mod + 2] : "-", m->arg);
     }
-    return save_end(f, tmp, path);
+    return safe_close(&sf, 1) ? 0 : -1;
 }
 
 static void midimap_load(void)
@@ -1296,6 +1337,7 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
     case MA_SAVE: if (rise) save_slot(preset_slot); return;
     case MA_TAP: if (rise) tap_tempo(); return;
     case MA_STICK: if (rise) stick_toggle(m->arg, -1); return;
+    case MA_MORPH: morph_at = v; toast(morph_to < 0 ? "MORPH %.0f%%  (NO SLOT CHOSEN: MOTION)" : "MORPH %.0f%%", v * 100.f); break;
     case MA_JOG: {
         /* relative: 1..63 up, 65..127 down (two's complement); 64 nothing */
         int d = val < 64 ? val : val - 128;
@@ -1379,6 +1421,12 @@ static void learn_now(const MidiMap *t, char *o, int n)
 
 static void midi_event(const MidiEv *e)
 {
+    if (e->type == MIDI_PROGRAM && !midi_learn) { /* a program change: its slot, 1-16 (any channel; 17 is 1 again) */
+        midi_seen = 1, midi_flash = SDL_GetTicks() + 120;
+        preset_slot = e->num & 15;
+        load_factory_or_slot(0);
+        return;
+    }
     if (e->type != MIDI_CC && e->type != MIDI_NOTE) return; /* (the clock, start and stop: mclock's, on the reader's thread) */
     int src = e->note, ch = e->ch, num = e->num & 127, val = e->val & 127;
     int rise = val >= 64 && mlast[src][ch][num] < 64;
@@ -1481,15 +1529,13 @@ static void keyboard(const SDL_Event *e)
 #define C_TEXT 0xe4e7f0
 #define C_DIM 0x7c8398
 #define C_ACC 0x8a7dff
-#define C_WARM 0xffb45a
-#define C_COOL 0x5ad1ff
 #define C_GOOD 0x6ee7a0
 #define C_BAD 0xff5a6e
-#define C_LCD 0x0c1a14
-#define C_LCDTXT 0x9df2c4
 static const uint32_t MODCOL[NMOD] = {0xe8961e, 0x6a4fd0, 0x2fb04a, 0x1f78d6}; /* the name bands */
 static const uint32_t AXCOL[NAX] = {0xff7ab6, 0xffd15a, 0x5ad1ff, 0x8affc1};
 static const char *const AXN[NAX] = {"LX", "LY", "RX", "RY"};
+static const uint32_t MOCOL[NMOTION] = {0xc9a6ff, 0xffa65a, 0xa8e05a};
+static const char *const MON[NMOTION] = {"M1", "M2", "M3"};
 
 static void text_c(int cx, int y, const char *s, uint32_t c, int font) { gfx_text(cx - gfx_text_w(s, font) / 2, y, s, c, font); }
 static void text_r(int rx, int y, const char *s, uint32_t c, int font) { gfx_text(rx - gfx_text_w(s, font), y, s, c, font); }
@@ -1527,7 +1573,6 @@ static void xy_pad(int x, int y, int sz, float bx, float by, float lx, float ly,
 /* ---------------------------------------------------------------- the board's look: raw-aluminium
  * boxes with black lettering, black knurled knobs with a pointer nub, chrome footswitches,
  * a Dymo-tape readout, and two joystick gimbals on the master box for the sticks. */
-#define ALU 0xc4c6c7         /* sandblasted aluminium */
 #define INK 0x08090a         /* the lettering */
 #define INK_LIGHT 0xe9eaeb   /* the lit edge of a dot punched in the metal */
 #define ACCENT 0xff9a1f      /* what is selected */
@@ -1740,16 +1785,18 @@ static void hslider(int x, int y, int w, float stored, float lv, uint32_t col_, 
     if (fabsf(lv - stored) > 0.004f) gfx_fill(x + (int)(w * lv) - 2, y - 5, 4, thick + 10, axc);
 }
 
-/* which stick axis moves parameter k of module m now (NULL: none; k -1: LEVEL) */
+/* what moves parameter k of module m now, a stick axis or else a modulator (NULL: none; k -1: LEVEL) */
 static const char *axis_of(int m, int k, uint32_t *c)
 {
     if (!stick_matrix) {
         if (m == focus_mod && k >= 0 && k < 4) { *c = AXCOL[k]; return AXN[k]; }
-        return NULL;
-    }
-    for (int ax = 0; ax < NAX; ax++)
+    } else
+        for (int ax = 0; ax < NAX; ax++)
+            for (int s = 0; s < 2; s++)
+                if (matrix[ax][s].mod == m && matrix[ax][s].param == k) { *c = AXCOL[ax]; return AXN[ax]; }
+    for (int i = 0; i < NMOTION; i++)
         for (int s = 0; s < 2; s++)
-            if (matrix[ax][s].mod == m && matrix[ax][s].param == k) { *c = AXCOL[ax]; return AXN[ax]; }
+            if (mo[i].to[s].mod == m && mo[i].to[s].param == k) { *c = MOCOL[i]; return MON[i]; }
     return NULL;
 }
 
@@ -1804,8 +1851,8 @@ static void pedal(int x, int m, int pass)
         fit(b, PED_W / 2 - 4);
         stamp_c(cx, cy + 46, b, 0, 1);
         if (ax) { /* which stick: a small painted dot and its letters */
-            gfx_disc(cx - 40, cy - 34, 5.f, axc);
-            stamp(cx - 34, cy - 45, ax, 0, 0);
+            gfx_disc(cx - 40, cy - 44, 5.f, axc);
+            stamp(cx - 32, cy - 55, ax, 0, 0);
         }
     }
 
@@ -1839,8 +1886,10 @@ static void pedal(int x, int m, int pass)
         snprintf(b, sizeof b, "LEVEL %.0f%%", live.m[m].mix * 100.f);
     else if (focused && s == R_ALGO)
         snprintf(b, sizeof b, "%d/%d %s  F1:DEEP", a + 1, mi->nalgo, mi->algo[a]);
-    else
+    else if ((int)strlen(mi->blurb[a]) * 9 <= PED_W - 30)
         snprintf(b, sizeof b, "%s", mi->blurb[a]);
+    else /* (a longer one is on the DEEP page, whole) */
+        snprintf(b, sizeof b, "LEVEL %.0f%%", live.m[m].mix * 100.f);
     dymo(x + PED_W / 2, y + 566, b, focused ? 0x14161a : 0x2a2c31);
 
     /* the LED, the footswitch, the serial */
@@ -1942,7 +1991,11 @@ static void master_strip(int x, int w, int pass)
         if (pass) { joystick(x + w / 2, cy, sz, av[2 * s], av[2 * s + 1], stick_matrix ? 0x8a8c90 : AXCOL[2 * s], s); continue; }
         char lab[40];
         if (stick_matrix) snprintf(lab, sizeof lab, "%s MATRIX", s ? "R" : "L");
-        else snprintf(lab, sizeof lab, "%.5s/%.5s", eng_info(m)->pname[a][2 * s], eng_info(m)->pname[a][2 * s + 1]);
+        else {
+            const char *px = eng_info(m)->pname[a][2 * s], *py = eng_info(m)->pname[a][2 * s + 1];
+            snprintf(lab, sizeof lab, "%s/%s", px, py);
+            if (stamp_w(lab, 0, 0) > w - 8) snprintf(lab, sizeof lab, "%.8s/%.8s", px, py);
+        }
         stamp_c(x + w / 2, cy + sz / 2 + 3, lab, 0, 0);
     }
 }
@@ -2114,13 +2167,9 @@ static void draw_deep(void)
         char v[64];
         float val = base.m[m].p[a][k];
         mi->fmt(a, k, val, &base, v, sizeof v);
-        /* a parameter the sticks move (MATRIX) shows its stick */
-        const char *axn = NULL;
+        /* a parameter a stick or a modulator moves shows which */
         uint32_t axc = 0;
-        if (stick_matrix)
-            for (int ax = 0; ax < NAX && !axn; ax++)
-                for (int s2 = 0; s2 < 2; s2++)
-                    if (matrix[ax][s2].mod == m && matrix[ax][s2].param == k) { axn = AXN[ax]; axc = AXCOL[ax]; break; }
+        const char *axn = axis_of(m, k, &axc);
         int dflt = fabsf(val - mi->pdef[a][k]) < 0.004f;
         char lab[48];
         snprintf(lab, sizeof lab, "%s%s", mi->pname[a][k], dflt ? "" : " *");
@@ -2142,6 +2191,74 @@ static void draw_routing(void)
     uar_page_draw(&rpage, &d, 92, 40, 840, 680);
 }
 
+/* a list taller than the page: ov_scroll follows the choice, with a bar beside it that says where it is */
+static void list_scroll(int ov, int n, int vis, int x, int y, int rowh)
+{
+    int r = ov_sel[ov], *top = &ov_scroll[ov];
+    if (r < *top) *top = r;
+    if (r >= *top + vis) *top = r - vis + 1;
+    if (n <= vis) return;
+    int h = vis * rowh - 6;
+    gfx_fill(x, y, 6, h, C_PANEL);
+    gfx_fill(x, y + h * *top / n, 6, h * vis / n, C_ACC);
+}
+/* what A does on the row chosen, over the page's last line */
+static void list_help(int x, const char *s) { gfx_text(x + 16, 40 + 680 - 58, s, C_TEXT, FONT_SMALL); }
+
+/* MOTION: the morph and the modulators on the left; on the right each modulator's shape and where it is now */
+static void draw_motion(int x, int ry, int w)
+{
+    enum { VIS = 13 };
+    int r = ov_sel[OV_MOTION];
+    list_scroll(OV_MOTION, NMRROW, VIS, x + 560, ry, 38);
+    for (int i = ov_scroll[OV_MOTION]; i < NMRROW && i < ov_scroll[OV_MOTION] + VIS; i++) {
+        static const char *const N[NMOROW] = {"SHAPE", "RATE", " MOVES", " DEPTH", " MOVES 2", " DEPTH 2"};
+        char lab[32], v[96];
+        const char *tag = NULL;
+        uint32_t c = C_ACC;
+        float bar = -1.f;
+        if (i == 0) {
+            snprintf(lab, sizeof lab, "MORPH TO");
+            if (morph_to < 0) snprintf(v, sizeof v, "OFF");
+            else snprintf(v, sizeof v, "SLOT %d  %s", morph_to + 1, board_b_name);
+        } else if (i == 1) snprintf(lab, sizeof lab, "MORPH"), snprintf(v, sizeof v, "%.0f%%", morph_at * 100.f), bar = morph_at;
+        else {
+            int k = (i - 2) / NMOROW, f = (i - 2) % NMOROW;
+            const Motion *m = &mo[k];
+            const Target *t = &m->to[f >= MO_TO2];
+            c = MOCOL[k], tag = MON[k];
+            snprintf(lab, sizeof lab, "%s", f == MO_RATE && m->shape == SH_FOLLOW ? "LETS GO" : N[f]);
+            if (f == MO_SHAPE) snprintf(v, sizeof v, "%s", SHAPE_NAME[m->shape]);
+            else if (f == MO_RATE) rate_name(m, v, sizeof v);
+            else if (f == MO_TO1 || f == MO_TO2) target_name(*t, v, sizeof v);
+            else snprintf(v, sizeof v, "%+.0f%%", t->depth * 100.f), bar = 0.5f + 0.5f * t->depth;
+        }
+        row_box(x + 16, ry + (i - ov_scroll[OV_MOTION]) * 38, 540, i == r, lab, v, c, tag, c, bar);
+    }
+    int f = r < 2 ? -1 : (r - 2) % NMOROW, sh = r < 2 ? 0 : mo[(r - 2) / NMOROW].shape;
+    list_help(x, r == 0 ? "A: this slot / off" : r == 1 ? "A: across" : f == MO_TO1 || f == MO_TO2 ? "A: the knob last chosen on the board"
+                 : f == MO_DEPTH1 || f == MO_DEPTH2 ? "A: turn it round" : sh >= SH_RANDOM && sh != SH_FOLLOW ? "A: new numbers" : "");
+    for (int k = 0; k < NMOTION; k++) {
+        int px = x + 590, py = ry + k * 164, pw = w - 610, ph = 124;
+        float now = atomic_load_explicit(&mo_now[k], memory_order_relaxed);
+        gfx_text(px, py, MON[k], MOCOL[k], FONT_SMALL);
+        text_r(px + pw, py, SHAPE_NAME[mo[k].shape], C_DIM, FONT_SMALL);
+        gfx_fill(px, py + 24, pw, ph, C_PANEL);
+        gfx_fill(px, py + 24 + ph / 2, pw, 1, C_LINE);
+        if (mo[k].shape != SH_FOLLOW)
+            for (int i = 2, y0 = 0; i < pw - 14; i++) {
+                /* one cycle; four steps of a random one or a drift */
+                float cyc = mo[k].shape == SH_RANDOM || mo[k].shape == SH_DRIFT ? 4.f : 1.f;
+                int y1 = py + 24 + ph / 2 - (int)(motion_shape(&mo[k], cyc * (float)(i - 2) / (float)(pw - 16)) * (ph / 2 - 8));
+                if (i == 2) y0 = y1;
+                gfx_fill(px + i, y0 < y1 ? y0 : y1, 2, abs(y1 - y0) + 2, MOCOL[k]);
+                y0 = y1;
+            }
+        int yn = py + 24 + ph / 2 - (int)(now * (ph / 2 - 8));
+        gfx_disc((float)(px + pw - 8), (float)yn, 5.f, C_TEXT);
+    }
+}
+
 static void draw_overlay(void)
 {
     if (overlay == OV_DEEP) { draw_deep(); return; }
@@ -2150,10 +2267,14 @@ static void draw_overlay(void)
     gfx_fill_a(0, 0, W, H, 0x000000, 150);
     gfx_fill(x, y, w, h, C_BG);
     gfx_rect(x, y, w, h, 2, C_ACC);
-    text_c(x + w / 4, y + 10, "SETUP", overlay == OV_SETUP ? C_TEXT : C_DIM, FONT_LARGE);
-    text_c(x + 3 * w / 4, y + 10, "STICKS", overlay == OV_STICKS ? C_TEXT : C_DIM, FONT_LARGE);
-    gfx_fill(overlay == OV_SETUP ? x + 40 : x + w / 2 + 40, y + 50, w / 2 - 80, 3, C_ACC);
-    gfx_text(x + 16, y + h - 30, "L1/R1 tab   up/down choose   left/right change   A do   B/F1 close   hold MENU: audio", C_DIM, FONT_SMALL);
+    static const char *const TAB[3] = {"SETUP", "STICKS", "MOTION"};
+    for (int k = 0; k < 3; k++) {
+        int here = overlay == OV_SETUP + k;
+        text_c(x + (2 * k + 1) * w / 6, y + 10, TAB[k], here ? C_TEXT : C_DIM, FONT_LARGE);
+        if (here) gfx_fill(x + k * w / 3 + 30, y + 50, w / 3 - 60, 3, C_ACC);
+    }
+    gfx_text(x + 16, y + h - 30, overlay == OV_SETUP ? "L1/R1 tab   up/down choose   left/right change   A do   B/F1 close   hold MENU: audio"
+             : "L1/R1 tab   up/down choose   left/right change   A: see the line above   B/F1 close", C_DIM, FONT_SMALL);
     int ry = y + 72;
     char lab[48], v[96];
     UaStatus ast;
@@ -2214,10 +2335,11 @@ static void draw_overlay(void)
         gfx_text(x + 24, ry + NSROW * 33 + 34, l2, C_DIM, FONT_SMALL);
         return;
     }
+    if (overlay == OV_MOTION) { draw_motion(x, ry, w); return; }
     /* STICKS: the matrix on the left, the sticks on the right */
     int vis = 13, r = ov_sel[OV_STICKS];
-    if (r < ov_scroll[OV_STICKS]) ov_scroll[OV_STICKS] = r;
-    if (r >= ov_scroll[OV_STICKS] + vis) ov_scroll[OV_STICKS] = r - vis + 1;
+    list_scroll(OV_STICKS, NXROW, vis, x + 560, ry, 38);
+    list_help(x, r < 3 ? "A: change it" : (r - 3) & 1 ? "A: turn it round" : "A: the knob last chosen on the board");
     for (int i = ov_scroll[OV_STICKS]; i < NXROW && i < ov_scroll[OV_STICKS] + vis; i++) {
         uint32_t ac = C_ACC;
         const char *axn = NULL;
@@ -2247,6 +2369,7 @@ static void draw_overlay(void)
 /* what a box shows, as a number: when it changes, the box is drawn again into the cache */
 static uint64_t hmix(uint64_t h, int64_t v) { return (h ^ (uint64_t)v) * 0x100000001b3ull; }
 static int64_t q(float v) { return (int64_t)lrintf(v * 2048.f); }
+static int64_t qlive(float v) { return (int64_t)lrintf(v * 256.f); } /* what sticks and modulators move: a pixel of a knob */
 static uint64_t box_hash(int k, int m)
 {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -2254,12 +2377,14 @@ static uint64_t box_hash(int k, int m)
     if (m >= 0) {
         const ModState *ms = &base.m[m];
         int a = ms->algo;
-        h = hmix(h, sel[m]), h = hmix(h, a), h = hmix(h, ms->bypass), h = hmix(h, q(ms->mix)), h = hmix(h, q(live.m[m].mix));
+        h = hmix(h, sel[m]), h = hmix(h, a), h = hmix(h, ms->bypass), h = hmix(h, q(ms->mix)), h = hmix(h, qlive(live.m[m].mix));
         h = hmix(h, q(base.bpm)); /* a readout locked to the tempo says its time */
         h = hmix(h, m == M_DELAY ? base.freeze_dly : m == M_VERB ? base.freeze_verb : 0);
-        for (int p = 0; p < NBOARD; p++) h = hmix(h, q(ms->p[a][p])), h = hmix(h, q(live.m[m].p[a][p]));
+        for (int p = 0; p < NBOARD; p++) h = hmix(h, q(ms->p[a][p])), h = hmix(h, qlive(live.m[m].p[a][p]));
         for (int ax = 0; ax < NAX; ax++)
             for (int t = 0; t < 2; t++) h = hmix(h, matrix[ax][t].mod * 64 + matrix[ax][t].param), h = hmix(h, q(matrix[ax][t].depth));
+        for (int i = 0; i < NMOTION; i++)
+            for (int t = 0; t < 2; t++) h = hmix(h, index_of(mo[i].to[t]));
     } else {
         h = hmix(h, sel[COL_MASTER]), h = hmix(h, q(base.in_db)), h = hmix(h, q(base.out_db)), h = hmix(h, q(base.dry)), h = hmix(h, q(base.bpm));
         h = hmix(h, base.order), h = hmix(h, base.route), h = hmix(h, route_which()), h = hmix(h, preset_slot), h = hmix(h, stick_latch), h = hmix(h, hold_on), h = hmix(h, base.m[focus_mod].algo);
@@ -2486,9 +2611,13 @@ static void tour(const char *path)
     sx[0] = 0.55f; sy[0] = 0.35f; sx[1] = -0.4f; sy[1] = 0.6f;
     vu_in[0] = vu_in[1] = 0.3f; vu_out[0] = 0.5f; vu_out[1] = 0.45f;
     for (int m = 0; m < NMOD; m++) vu_mod[m] = 0.2f + 0.1f * m;
+    mo[0] = (Motion){SH_DRIFT, 1, 1, {{M_VERB, 1, 0.4f}, {-1, 0, 0.5f}}};
+    mo[1] = (Motion){SH_PATTERN, 3, 7, {{M_DELAY, 1, -0.35f}, {TGT_MORPH, 0, 0.5f}}};
+    mo[2] = (Motion){SH_FOLLOW, 6, 3, {{M_VERB, -1, -0.5f}, {-1, 0, 0.5f}}};
+    morph_slot(1), morph_at = 0.25f;
     static const struct { int col, sel, ov; const char *tag; } S[] = {
         {COL_MOD, R_K1, OV_NONE, "board_mod"}, {COL_VERB, R_K2, OV_NONE, "board_verb"}, {COL_MASTER, MR_TEMPO, OV_NONE, "board_master"},
-        {COL_MASTER, MR_SETUP, OV_SETUP, "setup"}, {COL_MASTER, MR_STICKS, OV_STICKS, "sticks"},
+        {COL_MASTER, MR_SETUP, OV_SETUP, "setup"}, {COL_MASTER, MR_STICKS, OV_STICKS, "sticks"}, {COL_MASTER, MR_STICKS, OV_MOTION, "motion"},
         {COL_MOD, R_ALGO, OV_DEEP, "deep_mod"}, {COL_VERB, R_ALGO, OV_DEEP, "deep_verb"}, {COL_DELAY, R_ALGO, OV_NONE, "board_algo"}, {COL_MASTER, MR_TOGS, OV_NONE, "board_toggles"},
     };
     for (unsigned i = 0; i < sizeof S / sizeof *S; i++) {
@@ -2496,6 +2625,7 @@ static void tour(const char *path)
         sel[col] = S[i].sel;
         overlay = S[i].ov;
         ov_sel[OV_STICKS] = 3;
+        ov_sel[OV_MOTION] = 4;
         ov_sel[OV_DEEP] = 1;
         tog_sel = 1;
         build_live(0.f);
@@ -2555,6 +2685,8 @@ static void tour(const char *path)
         upd_open = 0;
         u->state = UP_IDLE;
     }
+    motion_default(mo);
+    morph_slot(-1), morph_at = 0.f;
     base = keep;
 }
 
@@ -2582,16 +2714,30 @@ static void nav_files(void)
     snprintf(dir, sizeof dir, "%s", app_dir);
     snprintf(app_dir, sizeof app_dir, "%.480s/navtest", dir);
     mkdir(app_dir, 0755);
-    Patch p, was = base;
+    Preset p, was;
+    gather(&was);
     state_path(path, sizeof path);
     nav_write(path, "in_db=900\nout_db=-900\ndry=7\norder=-1\nm1.algo=-3\nm2.algo=99\nm3.mix=5\nx0.0=1,2,40\nx1.0=1,99,1\n");
-    nav_check("a bad preset loads", load_patch(path, &p) == 0);
-    nav_check("... its levels in range", p.in_db == 24.f && p.out_db == -24.f && p.dry == 1.f && p.m[M_VERB].mix == 1.f);
-    nav_check("... its order and algorithms too", p.order >= 0 && p.order < NORDER && p.m[M_MOD].algo >= 0 && p.m[M_MOD].algo < eng_info(M_MOD)->nalgo &&
-                                                      p.m[M_DELAY].algo >= 0 && p.m[M_DELAY].algo < eng_info(M_DELAY)->nalgo);
-    nav_check("... and the matrix", matrix[0][0].depth == 1.f && matrix[1][0].param < NPARAM);
+    nav_check("a bad preset loads", preset_read(path, &p) == 0);
+    nav_check("... its levels in range", p.patch.in_db == 24.f && p.patch.out_db == -24.f && p.patch.dry == 1.f && p.patch.m[M_VERB].mix == 1.f);
+    nav_check("... its order and algorithms too", p.patch.order >= 0 && p.patch.order < NORDER && p.patch.m[M_MOD].algo >= 0 && p.patch.m[M_MOD].algo < eng_info(M_MOD)->nalgo &&
+                                                      p.patch.m[M_DELAY].algo >= 0 && p.patch.m[M_DELAY].algo < eng_info(M_DELAY)->nalgo);
+    nav_check("... and the matrix", p.matrix[0][0].depth == 1.f && p.matrix[1][0].param < NPARAM);
     base.in_db = 3.f;
-    nav_check("the state saves", save_state() == 0 && load_patch(path, &p) == 0 && p.in_db == 3.f);
+    nav_check("the state saves", save_state() == 0 && preset_read(path, &p) == 0 && p.patch.in_db == 3.f);
+
+    /* the modulators and the morph: through a preset and back; what is out of range left out */
+    Preset w, back;
+    preset_default(&w);
+    w.mo[1] = (Motion){SH_PATTERN, 11, 4000000000u, {{M_DELAY, 9, -0.25f}, {TGT_MORPH, 0, 1.f}}};
+    w.morph_to = 15, w.morph = 0.5f, w.matrix[AX_RY][1] = (Target){TGT_MORPH, 0, 1.f};
+    nav_check("a preset with MOTION saves and comes back whole",
+              preset_write(path, &w) == 0 && preset_read(path, &back) == 0 && !memcmp(back.mo, w.mo, sizeof w.mo) &&
+                  !memcmp(back.matrix, w.matrix, sizeof w.matrix) && back.morph_to == 15 && back.morph == 0.5f);
+    nav_write(path, "morph.to=16\nmorph=9\nl0=99,1,1\nl1=1,99,1\nl9=1,1,1\nl0.0=9,1,1\nl2.7=1,1,1\nl2.0=1,2,-9\n");
+    preset_default(&w);
+    w.mo[2].to[0] = (Target){1, 2, -1.f};
+    nav_check("... a bad one's lines left out", preset_read(path, &back) == 0 && back.morph_to == -1 && back.morph == 1.f && !memcmp(back.mo, w.mo, sizeof w.mo));
 
     midimap_path(path, sizeof path);
     nav_write(path, "* cc21 PARAM MOD -5\n* cc22 PARAM MOD 99\n0 cc23 LEVEL MOD 0\n17 cc24 LEVEL MOD 0\n* cc300 LEVEL MOD 0\n"
@@ -2625,8 +2771,7 @@ static void nav_files(void)
         bad += sane(x);
     }
     nav_check("the engine's guard stops NaN, Inf and 1e5", !bad && sane(0.f) && sane(-1.f) && sane(9999.f));
-    base = was;
-    matrix_default();
+    adopt(&was);
 }
 
 static int nav_test(void)
@@ -2690,6 +2835,31 @@ static int nav_test(void)
     nav_tap(BI_B);
     nav_check("B closes it", overlay == OV_NONE);
     uar_fill_chain(&routing, NMOD);
+    /* MOTION: HOME, then L1 round to it; a target from the board's knob, the morph's slot */
+    set_col(COL_VERB), sel[COL_VERB] = R_K2;
+    nav_tap(BI_F2); nav_tap(BI_F1); nav_tap(BI_L1);
+    nav_check("F2, F1, L1: MOTION", overlay == OV_MOTION);
+    ov_sel[OV_MOTION] = 2 + MO_TO1;
+    nav_tap(BI_A);
+    nav_check("A on MOVES: REVERB's K2, the knob last chosen", mo[0].to[0].mod == M_VERB && mo[0].to[0].param == 1);
+    nav_tap(BI_RIGHT);
+    nav_check("-> the next one", index_of(mo[0].to[0]) > index_of((Target){M_VERB, 1, 0}));
+    nav_tap(BI_DOWN);
+    float dep = mo[0].to[0].depth;
+    nav_tap(BI_A); nav_check("A on DEPTH turns it round", mo[0].to[0].depth == -dep);
+    ov_sel[OV_MOTION] = 0;
+    preset_slot = 2;
+    nav_tap(BI_A); nav_check("A on MORPH TO: this slot", morph_to == 2 && *board_b_name);
+    nav_tap(BI_DOWN); nav_tap(BI_A);
+    build_live(0.f);
+    nav_check("A on MORPH: across, and the screen shows it", morph_at == 1.f && live.m[M_VERB].algo == board_b.m[M_VERB].algo);
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 1, .val = 0});
+    nav_check("the modulation wheel: MORPH", morph_at == 0.f);
+    midi_event(&(MidiEv){.type = MIDI_PROGRAM, .ch = 3, .num = 17});
+    nav_check("a program change: its slot", preset_slot == 1);
+    nav_tap(BI_B); nav_check("B closes MOTION", overlay == OV_NONE);
+    preset_slot = 0;
+    adopt_factory(0);
     nav_files();
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
     return nav_fails ? 1 : 0;
@@ -2733,17 +2903,15 @@ int main(int argc, char **argv)
     eng = engine_new();
     if (!eng) { fprintf(stderr, "out of memory\n"); return 1; }
     if (engine_set_async(eng, 1) != 0) perf_log("START", "no helper thread: algorithm changes clear their memory in the audio thread");
-    patch_default(&base);
-    matrix_default();
     {
         char sp[600];
         state_path(sp, sizeof sp);
-        Patch p;
-        if (!shot_path && load_patch(sp, &p) == 0) base = p;
-        else snprintf(patch_name, sizeof patch_name, "%s", patch_factory(&base, 0));
+        Preset p;
+        if (!shot_path && preset_read(sp, &p) == 0) adopt(&p);
+        else adopt_factory(0);
     }
     build_live(0.f);
-    publish(&live);
+    publish(&sound);
     midimap_load();
     /* the self-updater: on by default on the TrimUI; TFX_UPDATE=0 (in launch.sh) turns it off,
      * TFX_UPDATE=1 turns it on in a desktop build */
@@ -2877,7 +3045,7 @@ int main(int argc, char **argv)
         repeats();
         update_watch(t0);
         build_live(dt);
-        publish(&live);
+        publish(&sound);
 
         /* the state, a couple of seconds after the last change */
         if (dirty && t0 - last_change > 2000 && t0 - saved_at > 2000) {
@@ -2921,7 +3089,6 @@ int main(int argc, char **argv)
     ringleds_close();
     mcio_stop();
     midi_close();
-    bi_switch_close();
     perf_close(); /* its last lines read the engine's levels (log_input): the engine goes after it */
     engine_free(eng);
     SDL_Quit();

@@ -181,15 +181,6 @@ static int event_pad(SDL_JoystickID id)
     return muos && kind == BI_PAD_TRIMUI ? -1 : kind;
 }
 
-int bi_pad_kind(void)
-{
-    int k = -1;
-    for (int i = 0; i < npads; i++)
-        if (pads[i].kind != BI_PAD_TRIMUI || k < 0)
-            k = pads[i].kind;
-    return k;
-}
-
 int bi_is_brickpro(void)
 {
     for (int i = 0; i < npads; i++)
@@ -277,40 +268,4 @@ int bi_event(const SDL_Event *e, BiEvent *out, int max)
         break;
     }
     return n;
-}
-
-/* ---------------------------------------------------------------- the side switch */
-#define SW_GPIO "243"
-#define SW_DIR "/sys/class/gpio/gpio" SW_GPIO
-static int sw_exported_here;
-
-static int write_sys(const char *path, const char *v)
-{
-    int fd = open(path, O_WRONLY);
-    if (fd < 0)
-        return 0;
-    int ok = write(fd, v, strlen(v)) == (ssize_t)strlen(v);
-    close(fd);
-    return ok;
-}
-
-int bi_switch_read(void)
-{
-    char b[8];
-    if (!read_line(SW_DIR "/value", b, sizeof b)) {
-        if (sw_exported_here || !write_sys("/sys/class/gpio/export", SW_GPIO))
-            return -1;
-        sw_exported_here = 1;
-        write_sys(SW_DIR "/direction", "in");
-        if (!read_line(SW_DIR "/value", b, sizeof b))
-            return -1;
-    }
-    return b[0] == '1';
-}
-
-void bi_switch_close(void)
-{
-    if (sw_exported_here)
-        write_sys("/sys/class/gpio/unexport", SW_GPIO);
-    sw_exported_here = 0;
 }
