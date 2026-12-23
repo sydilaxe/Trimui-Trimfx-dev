@@ -18,7 +18,7 @@ Each release has this manual as a PDF, `TrimFX-manual.pdf`.
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)
 
 **Status: in testing.** The engine is tested on the host (every algorithm, `make test`), and the
-app builds for MustardOS. It has **not yet run on Brick hardware.**
+app has run on a TrimUI Brick with MustardOS.
 
 - Every module has several **algorithms** (L2 / R2). Each algorithm has its own controls, and each
   remembers its settings.
