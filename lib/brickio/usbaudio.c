@@ -1701,7 +1701,8 @@ void ua_stop(void)
     rts_irq_restore(&irq_saved), restore_pm(), tuned_card = -1;
     rts_noidle_close(&noidle_fd);
     started = 0;
-    if (ipad_mode) ua_set_ipad(UI_OFF); /* (the port back as it was, for the next app) */
+    ipad_took_link = 0; /* (0.7.7) the app is closing: its clock link isn't set up again, whichever it stops first */
+    if (ipad_mode) ua_set_ipad(UI_OFF); /* (the port let go, for the next app) */
     tune_stop(); /* (and if the app never gets here, the keeper puts it back as it ends) */
     pwf_give_back(); /* (PipeWire has the interface back: the system's sound as it was) */
 }
