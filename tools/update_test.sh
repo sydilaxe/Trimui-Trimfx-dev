@@ -23,6 +23,8 @@ cp build/trimfx_update "$R/trimfx"
 head -c 300000 /dev/urandom > "$R/README.md"
 echo theirs > "$R/state.txt"
 echo theirs > "$R/midimap.txt"
+echo theirs > "$R/routing.txt"
+echo theirs > "$R/midiclock.txt"
 echo theirs > "$R/presets/slot01.txt"
 Z=TrimFX-mustardos.muxapp
 (cd $T/rel && zip -qr $Z "TrimFX")
@@ -37,6 +39,8 @@ echo old > $A/launch.sh
 echo old > $A/presets/README.txt
 echo mine > $A/state.txt
 echo mine > $A/midimap.txt
+echo mine > $A/routing.txt
+echo mine > $A/midiclock.txt
 echo mine > $A/presets/slot01.txt
 echo mine > $A/presets/slot16.txt
 echo mine > $A/log.txt
@@ -64,6 +68,14 @@ done
 fail() { echo "update test: $*" >&2; exit 1; }
 
 cp -r $A $T/before
+# without its CA certificates the app can't tell whose server it is: HTTPS must not open at all
+mkdir -p $T/nocert
+if out=$(TFX_UPDATE_API=https://127.0.0.1:$PORT/latest.json build/trimfx_update $T/nocert 2>&1); then
+    fail "HTTPS opened without CA certificates"
+fi
+echo "$out" | grep -q "no CA certificates" || fail "HTTPS without CA certificates: $out"
+echo "update test: no CA certificates, no HTTPS"
+
 if TFX_UPDATE_API=http://127.0.0.1:$((PORT + 1))/latest.json build/trimfx_update $A; then
     fail "a damaged zip was installed"
 fi
@@ -78,7 +90,7 @@ cmp -s $A/mux_launch.sh "$R/mux_launch.sh" || fail "mux_launch.sh wasn't replace
 test -x $A/mux_launch.sh || fail "mux_launch.sh isn't executable"
 cmp -s $A/presets/README.txt "$R/presets/README.txt" || fail "presets/README.txt wasn't replaced"
 cmp -s $A/glyph/trimfx.svg "$R/glyph/trimfx.svg" || fail "the glyph's folder wasn't made"
-for f in state.txt midimap.txt presets/slot01.txt presets/slot16.txt log.txt; do
+for f in state.txt midimap.txt routing.txt midiclock.txt presets/slot01.txt presets/slot16.txt log.txt; do
     test "$(cat $A/$f)" = mine || fail "the user's $f was overwritten"
 done
 test "$(date -r $A/README.md +%Y)" = 2001 || fail "an unchanged file was rewritten"

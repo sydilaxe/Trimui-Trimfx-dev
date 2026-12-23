@@ -448,8 +448,8 @@ static void slot_block(Engine *e, int m, const Patch *pt, float *l, float *r, in
             orr = dr[i] + (wr[i] * wg - dr[i]) * a;
         }
         /* a guard against a module gone wrong: NaN or Inf out becomes silence */
-        if (!(fabsf(ol) < 1e4f)) ol = 0.f;
-        if (!(fabsf(orr) < 1e4f)) orr = 0.f;
+        if (!sane(ol)) ol = 0.f;
+        if (!sane(orr)) orr = 0.f;
         l[i] = ol; r[i] = orr;
         float q = fabsf(ol) > fabsf(orr) ? fabsf(ol) : fabsf(orr);
         if (q > pk) pk = q;

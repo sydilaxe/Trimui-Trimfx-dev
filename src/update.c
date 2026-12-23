@@ -463,9 +463,10 @@ static unsigned long rd32(const unsigned char *p)
 /* files the user owns: an update never writes them */
 static int keep_users(const char *rel)
 {
-    /* the whole state, the MIDI map, the log, the audio choices, the LEDs' saved settings, the preset slots */
+    /* the whole state, the MIDI map, the log, the audio choices, the routing, the clock's mode, the LEDs' saved
+     * settings, the preset slots */
     return !strcmp(rel, "state.txt") || !strcmp(rel, "midimap.txt") || !strcmp(rel, "log.txt") || !strcmp(rel, "audio.txt") ||
-           !strcmp(rel, "ringleds_saved.txt") || !strncmp(rel, "presets/slot", 12);
+           !strcmp(rel, "routing.txt") || !strcmp(rel, "midiclock.txt") || !strcmp(rel, "ringleds_saved.txt") || !strncmp(rel, "presets/slot", 12);
 }
 
 /* a path inside the app folder: relative, no "..", no empty parts, at most three deep */
@@ -605,9 +606,9 @@ int update_unzip(const unsigned char *zip, long len, const char *dir, char *err,
         }
         snprintf(tmp, sizeof tmp, "%s.new", path);
         if (make_parents(dir, rel, made, &nmade) || write_file(tmp, buf, (long)usize)) {
+            snprintf(err, errlen, "couldn't write %s (%s)", rel, strerror(errno)); /* before unlink sets errno */
             free(buf);
             unlink(tmp);
-            snprintf(err, errlen, "couldn't write %s (%s)", rel, strerror(errno));
             goto out;
         }
         free(buf);

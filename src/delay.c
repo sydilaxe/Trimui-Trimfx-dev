@@ -639,8 +639,7 @@ void delay_process(Delay *d, int algo, const float *p, const float *raw, const P
     float lev[MOD_BLOCK];
     int dp = DUCK_P[algo];
     float duck = dp >= 0 ? p[dp] : 0.f;
-    if (duck > 0.001f)
-        for (int i = 0; i < n; i++) lev[i] = 0.5f * (fabsf(l[i]) + fabsf(r[i]));
+    if (duck > 0.001f) duck_level(lev, l, r, n);
     switch (algo) {
     case DL_GRAIN: granular(d, p, raw, pt, l, r, n); break;
     case DL_RHYTHM: rhythm(d, p, raw, pt, l, r, n); break;
@@ -654,15 +653,9 @@ void delay_process(Delay *d, int algo, const float *p, const float *raw, const P
     default: erode(d, p, raw, pt, l, r, n); break;
     }
     /* DUCK: the repeats step back while you play, and swell up in the gaps */
-    if (duck > 0.001f) {
-        for (int i = 0; i < n; i++) {
-            d->dk_env += (lev[i] - d->dk_env) * (lev[i] > d->dk_env ? 0.01f : 0.0003f);
-            float g = 1.f / (1.f + duck * 16.f * d->dk_env);
-            d->dk_g += (g - d->dk_g) * (g < d->dk_g ? 0.003f : 0.0004f);
-            l[i] *= d->dk_g;
-            r[i] *= d->dk_g;
-        }
-    } else
+    if (duck > 0.001f)
+        duck_apply(&d->dk_env, &d->dk_g, duck, 0.0004f, lev, l, r, n);
+    else
         d->dk_g = 1.f, d->dk_env = 0.f;
 }
 

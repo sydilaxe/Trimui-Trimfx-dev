@@ -12,6 +12,31 @@
 #define TFX_2PI 6.28318530717959f
 
 static inline float clampf(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
+/* a number below 1e4 in size, not NaN or Inf: read off its bits, as under -ffast-math the compiler may take any
+ * comparison to be of real numbers and drop the test */
+static inline int sane(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    return (u & 0x7fffffffu) < 0x461c4000u; /* 1e4f */
+}
+
+/* DUCK (the delay's repeats, the reverb's tail): the wet steps back while you play and swells up in the gaps. The
+ * playing's level is taken before the effect writes over it. rise: how fast the wet comes back, a sample */
+static inline void duck_level(float *lev, const float *l, const float *r, int n)
+{
+    for (int i = 0; i < n; i++) lev[i] = 0.5f * (fabsf(l[i]) + fabsf(r[i]));
+}
+static inline void duck_apply(float *env, float *gain, float duck, float rise, const float *lev, float *l, float *r, int n)
+{
+    for (int i = 0; i < n; i++) {
+        *env += (lev[i] - *env) * (lev[i] > *env ? 0.01f : 0.0003f);
+        float g = 1.f / (1.f + duck * 16.f * *env);
+        *gain += (g - *gain) * (g < *gain ? 0.003f : rise);
+        l[i] *= *gain;
+        r[i] *= *gain;
+    }
+}
 static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 static inline float db2lin(float db) { return expf(db * 0.11512925f); }
 static inline float lin2db(float g) { return g > 1e-9f ? 20.f * log10f(g) : -180.f; }

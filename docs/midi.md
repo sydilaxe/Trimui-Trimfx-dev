@@ -14,7 +14,7 @@ The CC numbers below are this template's own, not the controller's factory scene
 the controller once with KONTROL Editor:
 
 1. **Scenes 1-5**: set the scene's global MIDI channel to **1, 2, 3, 4, 5**.
-   - Scene 1 (channel 1): the knobs move the box on screen (the one the D-pad, L1 / R1 or SELECT chose).
+   - Scene 1 (channel 1): the knobs move the box on screen (the one the D-pad, L1 / R1 chose).
    - Scenes 2-5 (channels 2-5): the knobs are always TONE, MOD, DELAY, REVERB.
    - Everything else does the same thing on every channel.
 2. **Knobs and sliders**: Control Change, 0-127, CC numbers as below.

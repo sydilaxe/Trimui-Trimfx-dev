@@ -82,8 +82,22 @@ jobs:
         run: make test
       - name: Self-update against a local fake GitHub
         run: make update-test
+      - name: The buttons, the files, and what a bad file can do
+        run: make navtest
       - name: Screenshots and WAVs
         run: make -j"$(nproc)" shots wavs
+      - name: The PDF manual
+        run: |
+          # README.md and docs/midi.md with the screens just drawn, as the release's version; every build makes
+          # it, so a README that won't print fails here and not at a release
+          pip install markdown-it-py==3.0.0
+          if [ -n "$RELEASE_TAG" ]; then v=$(printf '%s' "$RELEASE_TAG" | tr -d '[:space:]'); v=${v#[vV]}; else v=$(make -s version); fi
+          python3 tools/manual.py --version "$v" --shots build/shots --out build/TrimFX-manual.pdf
+          test "$(head -c 5 build/TrimFX-manual.pdf)" = "%PDF-"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrimFX-manual
+          path: build/TrimFX-manual.pdf
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -105,6 +119,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: TrimFX-mustardos
+      - uses: actions/download-artifact@v4
+        with:
+          name: TrimFX-manual
       - name: Check the package is the tag's version
         run: |
           # the mustardos job built it as the tag's version; a mismatch would make the app offer
@@ -121,7 +138,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files="TrimFX-mustardos.muxapp TrimFX-mustardos.muxapp.sha256"
+          # the manual for this version beside the package, a file of its own
+          files="TrimFX-mustardos.muxapp TrimFX-mustardos.muxapp.sha256 TrimFX-manual.pdf"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" $files --repo "$GITHUB_REPOSITORY" --clobber
           else

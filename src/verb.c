@@ -345,7 +345,7 @@ static void space(Verb *v, const float *p, const float *raw, int freeze, float *
         }
         v->splp += dk * (acc * 0.125f - v->splp);
         v->spfb = softclip(v->splp * g * sdrive) / sdrive;
-        dly_push(&v->sp, x + v->spfb * (freeze ? 1.f : 1.f) * 1.f);
+        dly_push(&v->sp, x + v->spfb);
         l[i] = ol * 0.6f;
         r[i] = orr * 0.6f;
     }
@@ -635,8 +635,7 @@ void verb_process(Verb *v, int algo, const float *p, const float *raw, const Pat
     int freeze = pt->freeze_verb;
     /* DEEP, every algorithm: DUCK (14) and WIDTH (15) */
     float duck = p[14], width = p[15] * 2.f, lev[MOD_BLOCK];
-    if (duck > 0.001f)
-        for (int i = 0; i < n; i++) lev[i] = 0.5f * (fabsf(l[i]) + fabsf(r[i]));
+    if (duck > 0.001f) duck_level(lev, l, r, n);
     /* the per-algorithm parameter slots for pre-delay and COLOR (MIDIVERB has neither) */
     float pre = algo == RV_MIDIVERB ? 0.f : p[4] * 0.5f * TFX_SR;
     float era = algo == RV_MIDIVERB ? 1.f : p[5];
@@ -684,15 +683,9 @@ void verb_process(Verb *v, int algo, const float *p, const float *raw, const Pat
             r[i] = m - s;
         }
     /* DUCK: the tail steps back while you play and blooms in the gaps */
-    if (duck > 0.001f) {
-        for (int i = 0; i < n; i++) {
-            v->dk_env += (lev[i] - v->dk_env) * (lev[i] > v->dk_env ? 0.01f : 0.0003f);
-            float g = 1.f / (1.f + duck * 16.f * v->dk_env);
-            v->dk_g += (g - v->dk_g) * (g < v->dk_g ? 0.003f : 0.0003f);
-            l[i] *= v->dk_g;
-            r[i] *= v->dk_g;
-        }
-    } else
+    if (duck > 0.001f)
+        duck_apply(&v->dk_env, &v->dk_g, duck, 0.0003f, lev, l, r, n);
+    else
         v->dk_g = 1.f, v->dk_env = 0.f;
 }
 

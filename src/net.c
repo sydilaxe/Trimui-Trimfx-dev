@@ -46,7 +46,7 @@ int net_init(const char *ca_bundle_path)
     int rc = mbedtls_x509_crt_parse_file(&g_ca, ca_bundle_path);
     g_ca_loaded = rc >= 0 && g_ca.version != 0;
     if (!g_ca_loaded)
-        fprintf(stderr, "net: could not load the CA bundle %s (HTTPS will be unverified)\n", ca_bundle_path);
+        fprintf(stderr, "net: could not load the CA bundle %s (HTTPS is off without it)\n", ca_bundle_path);
     return g_ca_loaded ? 0 : -1;
 }
 
@@ -91,6 +91,11 @@ static void tls_free(HttpConn *c)
 
 static int tls_start(HttpConn *c, const char *host, char *err, size_t errlen)
 {
+    /* what comes down is run: never from a server that can't be checked */
+    if (!g_ca_loaded) {
+        snprintf(err, errlen, "TLS: no CA certificates (cacert.pem)");
+        return -1;
+    }
     pthread_once(&g_psa_once, psa_init_once);
     struct TlsSession *t = calloc(1, sizeof *t);
     if (!t)
@@ -109,13 +114,9 @@ static int tls_start(HttpConn *c, const char *host, char *err, size_t errlen)
         return -1;
     }
     mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, &t->drbg);
-    if (g_ca_loaded) {
-        mbedtls_ssl_conf_ca_chain(&t->conf, &g_ca, NULL);
-        mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_verify(&t->conf, verify_cb, NULL);
-    }
-    else
-        mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_ca_chain(&t->conf, &g_ca, NULL);
+    mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_verify(&t->conf, verify_cb, NULL);
     rc = mbedtls_ssl_setup(&t->ssl, &t->conf);
     if (!rc)
         rc = mbedtls_ssl_set_hostname(&t->ssl, host);
@@ -394,6 +395,11 @@ int http_open(HttpConn *c, const char *url, char *err, size_t errlen)
             }
             else
                 snprintf(next, sizeof next, "%s", c->location);
+            if (!strncasecmp(cur, "https://", 8) && strncasecmp(next, "https://", 8)) {
+                snprintf(err, errlen, "redirected away from HTTPS");
+                http_close(c);
+                return -1;
+            }
             snprintf(cur, sizeof cur, "%s", next);
             http_close(c);
             continue;
