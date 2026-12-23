@@ -15,7 +15,7 @@ static char sysfs_dir[256];
 static int leader;
 static _Atomic(BlSession *) slot[BLA_MAX];
 static char slot_path[BLA_MAX][300]; /* the leader's: each session's sysfs folder (the manager's thread only) */
-static atomic_int in_audio;          /* the audio thread inside bla_send / bla_pull: a session isn't stopped under it */
+static atomic_int in_use;            /* a thread inside bla_send / bla_pull / bla_peers: a session isn't stopped under it */
 static pthread_t thr;
 static atomic_int running;
 static pthread_mutex_t add_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -31,19 +31,19 @@ static int add(BlTransport t, const char *path)
         snprintf(slot_path[k], sizeof slot_path[k], "%s", path ? path : "");
         atomic_store(&slot[k], s);
     }
-    else if (t.close) t.close(t.ctx);
+    else if (k < 0 && t.close) t.close(t.ctx); /* bl_start closes it itself when it fails */
     pthread_mutex_unlock(&add_mx);
     return s != NULL;
 }
 
 int bla_add(BlTransport t) { return add(t, NULL); }
 
-/* out of the slot first, then stopped once the audio thread can't be using it */
+/* out of the slot first, then stopped once no reader can be using it */
 static void drop(int k)
 {
     BlSession *s = atomic_exchange(&slot[k], NULL);
     if (!s) return;
-    while (atomic_load(&in_audio)) usleep(200);
+    while (atomic_load(&in_use)) usleep(200);
     bl_stop(s);
     slot_path[k][0] = 0;
 }
@@ -110,23 +110,23 @@ void bla_stop(void)
 
 void bla_send(int port, const float *stereo, int frames, double heard)
 {
-    atomic_fetch_add(&in_audio, 1);
+    atomic_fetch_add(&in_use, 1);
     for (int i = 0; i < BLA_MAX; i++) {
         BlSession *s = atomic_load(&slot[i]);
         if (s) bl_send_audio(s, port, stereo, frames, heard);
     }
-    atomic_fetch_sub(&in_audio, 1);
+    atomic_fetch_sub(&in_use, 1);
 }
 
 int bla_pull(int port, float *dst, int frames, double *heard)
 {
     int got = 0;
-    atomic_fetch_add(&in_audio, 1);
+    atomic_fetch_add(&in_use, 1);
     for (int i = 0; i < BLA_MAX && !got; i++) {
         BlSession *s = atomic_load(&slot[i]);
         if (s && bl_peer(s, NULL)) got = bl_pull(s, port, dst, frames, heard);
     }
-    atomic_fetch_sub(&in_audio, 1);
+    atomic_fetch_sub(&in_use, 1);
     if (!got) {
         memset(dst, 0, sizeof(float) * 2 * (size_t)frames);
         if (heard) *heard = -1.0;
@@ -144,6 +144,7 @@ int bla_sessions(void)
 int bla_peers(BlinkHello *first)
 {
     int n = 0;
+    atomic_fetch_add(&in_use, 1);
     for (int i = 0; i < BLA_MAX; i++) {
         BlSession *s = atomic_load(&slot[i]);
         BlinkHello h;
@@ -152,5 +153,6 @@ int bla_peers(BlinkHello *first)
             n++;
         }
     }
+    atomic_fetch_sub(&in_use, 1);
     return n;
 }

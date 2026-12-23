@@ -218,52 +218,63 @@ static void *craw, *praw;           /* native: the samples as the interface has 
 
 static int bytes_of(int fmt) { return fmt == FORMAT_S16_LE ? 2 : fmt == FORMAT_S24_3LE ? 3 : 4; }
 
+/* Each format its own loop (the switch once a buffer, not once a sample), and rounding inline: lrintf is a
+ * library call on the Brick (math-errno), once for every sample of every channel */
 static void to_float(const void *src, int fmt, float *dst, size_t n)
 {
     const uint8_t *b = src;
-    for (size_t i = 0; i < n; i++) {
-        int32_t v;
-        switch (fmt) {
-        case FORMAT_S16_LE: v = (int16_t)(b[2 * i] | b[2 * i + 1] << 8); dst[i] = (float)v * (1.f / 32768.f); break;
-        case FORMAT_S24_3LE: v = (int32_t)((uint32_t)b[3 * i] << 8 | (uint32_t)b[3 * i + 1] << 16 | (uint32_t)b[3 * i + 2] << 24) >> 8;
-            dst[i] = (float)v * (1.f / 8388608.f); break;
-        case FORMAT_S24_LE: v = (int32_t)((uint32_t)b[4 * i] << 8 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 24) >> 8;
-            dst[i] = (float)v * (1.f / 8388608.f); break;
-        default: v = (int32_t)((uint32_t)b[4 * i] | (uint32_t)b[4 * i + 1] << 8 | (uint32_t)b[4 * i + 2] << 16 | (uint32_t)b[4 * i + 3] << 24);
-            dst[i] = (float)((double)v * (1.0 / 2147483648.0)); break;
+    switch (fmt) {
+    case FORMAT_S16_LE:
+        for (size_t i = 0; i < n; i++) dst[i] = (float)(int16_t)(b[2 * i] | b[2 * i + 1] << 8) * (1.f / 32768.f);
+        break;
+    case FORMAT_S24_3LE:
+    case FORMAT_S24_LE: {
+        const size_t st = fmt == FORMAT_S24_3LE ? 3 : 4;
+        for (size_t i = 0; i < n; i++, b += st)
+            dst[i] = (float)((int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) >> 8) * (1.f / 8388608.f);
+    } break;
+    default:
+        for (size_t i = 0; i < n; i++, b += 4) {
+            int32_t v;
+            memcpy(&v, b, 4); /* (little-endian, as the Brick) */
+            dst[i] = (float)v * (1.f / 2147483648.f);
         }
+        break;
     }
 }
+
+/* the same full scale both ways (2^15, 2^23, 2^31), +1 clipped a step short; a NaN is -1 */
+static inline float clip1(float x) { return !(x > -1.f) ? -1.f : x > 1.f ? 1.f : x; }
+static inline int32_t round_i(float y) { return (int32_t)(y + (y < 0 ? -0.5f : 0.5f)); }
 
 static void from_float(const float *src, int fmt, void *dst, size_t n)
 {
     uint8_t *b = dst;
-    for (size_t i = 0; i < n; i++) {
-        float x = src[i]; /* the same full scale both ways (2^15, 2^23, 2^31), +1 clipped a step short */
-        if (!(x > -1.f)) x = -1.f; /* (a NaN too) */
-        if (x > 1.f) x = 1.f;
-        switch (fmt) {
-        case FORMAT_S16_LE: {
-            int32_t v = (int32_t)lrintf(x * 32768.f);
+    switch (fmt) {
+    case FORMAT_S16_LE:
+        for (size_t i = 0; i < n; i++, b += 2) {
+            int32_t v = round_i(clip1(src[i]) * 32768.f);
             if (v > 32767) v = 32767;
-            b[2 * i] = (uint8_t)v, b[2 * i + 1] = (uint8_t)(v >> 8);
-        } break;
-        case FORMAT_S24_3LE: {
-            int32_t v = (int32_t)lrintf(x * 8388608.f);
-            if (v > 8388607) v = 8388607;
-            b[3 * i] = (uint8_t)v, b[3 * i + 1] = (uint8_t)(v >> 8), b[3 * i + 2] = (uint8_t)(v >> 16);
-        } break;
-        case FORMAT_S24_LE: {
-            int32_t v = (int32_t)lrintf(x * 8388608.f);
-            if (v > 8388607) v = 8388607;
-            b[4 * i] = (uint8_t)v, b[4 * i + 1] = (uint8_t)(v >> 8), b[4 * i + 2] = (uint8_t)(v >> 16), b[4 * i + 3] = (uint8_t)(v < 0 ? 0xff : 0);
-        } break;
-        default: {
-            double d = (double)x * 2147483648.0;
-            int32_t v = d >= 2147483647.0 ? INT32_MAX : (int32_t)lrint(d);
-            b[4 * i] = (uint8_t)v, b[4 * i + 1] = (uint8_t)(v >> 8), b[4 * i + 2] = (uint8_t)(v >> 16), b[4 * i + 3] = (uint8_t)(v >> 24);
-        } break;
+            b[0] = (uint8_t)v, b[1] = (uint8_t)(v >> 8);
         }
+        break;
+    case FORMAT_S24_3LE:
+    case FORMAT_S24_LE: {
+        const int four = fmt == FORMAT_S24_LE;
+        for (size_t i = 0; i < n; i++, b += 3 + four) {
+            int32_t v = round_i(clip1(src[i]) * 8388608.f);
+            if (v > 8388607) v = 8388607;
+            b[0] = (uint8_t)v, b[1] = (uint8_t)(v >> 8), b[2] = (uint8_t)(v >> 16);
+            if (four) b[3] = (uint8_t)(v < 0 ? 0xff : 0);
+        }
+    } break;
+    default:
+        for (size_t i = 0; i < n; i++, b += 4) {
+            float y = clip1(src[i]) * 2147483648.f; /* (exact: a power of two) */
+            int32_t v = y >= 2147483648.f ? INT32_MAX : round_i(y);
+            memcpy(b, &v, 4);
+        }
+        break;
     }
 }
 

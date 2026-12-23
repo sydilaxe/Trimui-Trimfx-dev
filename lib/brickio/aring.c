@@ -200,7 +200,14 @@ int ar_pull(ARing *r, float *dst, int frames, int in_block, uint64_t now_ns)
     atomic_store_explicit(&r->ppm, (int)lrint(dev * 1e6), memory_order_relaxed);
 
     double from = r->pos, to = r->pos + skip;
-    for (int i = 0; i < frames; i++) {
+    if (skip == 0.0 && !r->fade_in && r->ratio == 1.0 && to == floor(to)) {
+        /* in step on a whole frame (exact mode): the cubic gives each frame as it is, so a copy (one or two runs) */
+        unsigned p = (unsigned)to & mask, n1 = (unsigned)frames < cap - p ? (unsigned)frames : cap - p;
+        memcpy(dst, r->buf + (size_t)ch * p, sizeof(float) * ch * n1);
+        memcpy(dst + (size_t)ch * n1, r->buf, sizeof(float) * ch * ((unsigned)frames - n1));
+        to += frames;
+    }
+    else for (int i = 0; i < frames; i++) {
         unsigned bi = (unsigned)to;
         float bt = (float)(to - floor(to));
         float x = skip != 0.0 && i < XF ? (float)i / XF : 1.f, fi = r->fade_in && i < XF ? (float)i / XF : 1.f;

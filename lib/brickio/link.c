@@ -1,6 +1,7 @@
 /* The clock link between Bricks over USB (see link.h). */
 #define _GNU_SOURCE
 #include "link.h"
+#include "monotime.h"
 #include "blink.h"
 #include "rtsys.h"
 #include <sys/ioctl.h>
@@ -30,13 +31,6 @@
 #define DATA_NAME "Brick link data"
 #define DATA_FFS "brickdata"
 #define DATA_DIR "/tmp/brickdata-ffs"
-
-static uint64_t now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
-}
 
 /* ------------------------------------------------------ descriptors */
 
@@ -277,7 +271,7 @@ int link_follow_state(void)
     if (!set_up)
         return 0;
     uint64_t t = last_in;
-    return t && now_us() - t < 2000000 ? 2 : 1;
+    return t && mono_us() - t < 2000000 ? 2 : 1;
 }
 
 /* the gadget as it would be left by a run that didn't end cleanly, or ours now */
@@ -362,7 +356,7 @@ static void *loop(void *arg)
         /* blocks until a leader sends (or the port is let go, or link_follow_stop wakes it) */
         ssize_t r = read(ep1, buf, sizeof buf);
         if (r > 0) {
-            uint64_t t = now_us();
+            uint64_t t = mono_us();
             if ((!last_in || t - last_in > 2000000) && notice_fn)
                 notice_fn("LINK: FOLLOWING THE LEADER BRICK");
             last_in = t;

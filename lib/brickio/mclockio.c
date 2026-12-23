@@ -2,6 +2,7 @@
 /* The musical clock, wired: see mclockio.h. */
 #define _GNU_SOURCE
 #include "mclockio.h"
+#include "monotime.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -18,17 +19,12 @@
 #include "rtsys.h"
 
 static McioConfig cfg;
-static atomic_int src_dev = -1; /* the MIDI port the clock comes in on (relayed clock skips it) */
+/* the MIDI port the clock comes in on (a relayed clock skips it), with midi_ports_gen() then in the bits above
+ * (once ports are renumbered, the port means nothing): one word, so the two are always read together. -1: none */
+static atomic_llong src_port = -1;
 
 static void lk(void) { if (cfg.lock) cfg.lock(); }
 static void ul(void) { if (cfg.unlock) cfg.unlock(); }
-
-static uint64_t now_us(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000ull + (uint64_t)t.tv_nsec / 1000;
-}
 
 /* ------------------------------------------------------------------ in */
 
@@ -61,7 +57,7 @@ static void on_clock(int dev, uint8_t b, int pos, uint64_t t_ns, void *ud)
 {
     (void)ud;
     if (b == 0xf2) { songpos(pos); return; }
-    atomic_store(&src_dev, dev); /* the port the clock (or its START) comes in on: a relay leaves it out */
+    atomic_store(&src_port, (long long)midi_ports_gen() << 8 | (dev & 0xff)); /* (a relay leaves it out) */
     realtime(b, t_ns / 1000);
 }
 
@@ -166,11 +162,12 @@ static void *loop(void *arg)
         fprintf(stderr, "mclockio: the clock thread at normal priority (real time refused)\n");
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
-    uint64_t scan_at = 0;
+    uint64_t scan_at = 0, watch_at = 0;
     while (atomic_load(&running)) {
-        uint64_t t = now_us();
+        uint64_t t = mono_us();
         if (cfg.links && t >= scan_at) links_scan(), scan_at = t + 1000000;
-        if (mclock_following()) { /* let go of a clock that has stopped */
+        if (mclock_following() && t >= watch_at) { /* let go of a clock that has stopped (a second's silence: every 50 ms is plenty) */
+            watch_at = t + 50000;
             lk();
             mclock_watch(t);
             ul();
@@ -178,7 +175,11 @@ static void *loop(void *arg)
         uint8_t out[16];
         int n = mclock_step(t, out, sizeof out);
         if (n) {
-            if (cfg.midi) midi_send_except(mclock_following() ? atomic_load(&src_dev) : -1, out, n);
+            if (cfg.midi) {
+                long long src = atomic_load(&src_port);
+                int skip = mclock_following() && src >= 0 && (unsigned)(src >> 8) == midi_ports_gen() ? (int)(src & 0xff) : -1;
+                midi_send_except(skip, out, n);
+            }
             if (cfg.links) links_send(out, n);
         }
         if (cfg.links && atomic_load(&nlnk) && (n = mclock_link_step(t, out, sizeof out)) > 0) links_send(out, n);
@@ -205,7 +206,7 @@ void mcio_init(const McioConfig *c)
 {
     cfg = *c;
     mclock_init(c->host);
-    atomic_store(&src_dev, -1);
+    atomic_store(&src_port, -1);
     pthread_mutex_lock(&feed_mx);
     fsxn = -1, fcommon = fcn = 0;
     pthread_mutex_unlock(&feed_mx);

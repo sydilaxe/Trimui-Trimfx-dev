@@ -65,10 +65,9 @@ void uap_open(int on) { open_ = on, sel = 0; } /* from the top each time */
 void uap_toggle(void) { uap_open(!open_); }
 
 /* the rows shown now: brickio's that apply, then the app's (R_APP + i) */
-static int rows_now(int *ids)
+static int rows_now(int *ids, const UaStatus *st)
 {
-    UaStatus s;
-    ua_status(&s);
+    const UaStatus s = *st;
     int n = 0, in = !ua_no_input();
     ids[n++] = R_OUT;
     if (in) ids[n++] = R_IN;
@@ -127,10 +126,9 @@ static const char *label(int id)
     return id >= R_APP ? app_rows[id - R_APP].label : l[id];
 }
 
-static void value(int id, char *v, int n)
+static void value(int id, const UaStatus *st, char *v, int n)
 {
-    UaStatus s;
-    ua_status(&s);
+    const UaStatus s = *st;
     float ms;
     switch (id) {
     case R_OUT:
@@ -234,7 +232,9 @@ static void press(int id)
 int uap_button(int b)
 {
     if (!open_) return 0;
-    int ids[MAXROWS], n = rows_now(ids);
+    UaStatus s;
+    ua_status(&s);
+    int ids[MAXROWS], n = rows_now(ids, &s);
     if (sel >= n) sel = n - 1;
     if (sel < 0) sel = 0;
     switch (b) {
@@ -261,10 +261,9 @@ static void put(const UapDraw *d, int x, int y, const char *s, int maxc, unsigne
     d->text(x, y, b, rgb, d->ud);
 }
 
-static void status_lines(char l[3][160])
+static void status_lines(char l[3][160], const UaStatus *st)
 {
-    UaStatus s;
-    ua_status(&s);
+    const UaStatus s = *st;
     float ms;
     const char *path = s.duplex ? (s.have_input ? "DUPLEX" : "PLAYBACK") : s.direct_out ? "DIRECT" : "SHARED";
     snprintf(l[0], 160, "%s%s%s  %s ~%.1f ms  driver %s", path, s.native ? " NATIVE" : "", s.resampling ? " RESAMPLED" : "",
@@ -280,7 +279,9 @@ static void status_lines(char l[3][160])
 void uap_draw(const UapDraw *d, int x, int y, int w, int h)
 {
     if (!open_ || !d || !d->fill || !d->text || d->cw <= 0 || d->lh <= 0) return;
-    int ids[MAXROWS], n = rows_now(ids);
+    UaStatus s; /* (once a frame: every row reads it) */
+    ua_status(&s);
+    int ids[MAXROWS], n = rows_now(ids, &s);
     if (sel >= n) sel = n - 1;
     if (sel < 0) sel = 0;
     int cw = d->cw, lh = d->lh, pad = cw;
@@ -315,7 +316,7 @@ void uap_draw(const UapDraw *d, int x, int y, int w, int h)
         }
         if (i == sel) d->fill(bx + 2, ty - 1, bw - 4, lh, d->sel, d->ud);
         char v[160];
-        value(ids[i], v, sizeof v);
+        value(ids[i], &s, v, sizeof v);
         int ind = is_detail(ids[i]) ? 2 : 0; /* a detail row, set in under its fold row */
         put(d, tx + ind * cw, ty, label(ids[i]), lc - ind, i == sel ? d->fg : d->dim);
         put(d, tx + (lc + 1) * cw, ty, v, vc, i == sel ? d->fg : d->dim);
@@ -324,9 +325,7 @@ void uap_draw(const UapDraw *d, int x, int y, int w, int h)
     if (top + vis < n) put(d, bx + bw - pad - cw, ty - lh, "v", 1, d->dim);
     ty += lh / 2;
     char l[3][160];
-    status_lines(l);
-    UaStatus s;
-    ua_status(&s);
+    status_lines(l, &s);
     for (int k = 0; k < 3; k++, ty += lh) put(d, tx, ty, l[k], cols, k == 2 && (s.dropouts || s.rt < 0) ? d->warn : d->dim);
     put(d, tx, by + bh - pad - lh + 2, "up/down choose  left/right change  A test / toggle  B close", cols, d->dim);
 }
