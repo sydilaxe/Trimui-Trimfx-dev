@@ -8,3 +8,6 @@ third_party/mbedtls/
 third_party/mbedtls.tar.bz2
 Apps/TrimFX/midimap.txt
 Apps/TrimFX/audio.txt
+Apps/TrimFX/routing.txt
+Apps/TrimFX/midiclock.txt
+Apps/TrimFX/ringleds_saved.txt

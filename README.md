@@ -12,7 +12,8 @@ USB in -> TONE -> MOD -> DELAY -> REVERB -> USB out
                                      reverse...)
 ```
 
-**Latest release:** [v0.6.0](../../releases/tag/v0.6.0) · [all releases](../../releases)
+**Latest release:** [v0.6.0](../../releases/tag/v0.6.0) · [all releases](../../releases).
+Each release has this manual as a PDF, `TrimFX-manual.pdf`.
 
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)
 
@@ -361,6 +362,9 @@ SDL2) and writes the `.muxapp`. `make test` runs the engine tests. Also:
   `TFX_WINDOWED=1 build/desktop/trimfx`; the keyboard stands in for the buttons, and `i j k l`
   and the numpad act as the sticks.
 - `make shots` saves screenshots of every page.
+- `make manual` prints the PDF manual, `build/TrimFX-manual.pdf`, from this README and `docs/midi.md` with
+  those screens. It needs `pip install markdown-it-py` and Chrome or Chromium (`CHROME=` for one that isn't found).
+- `make navtest` presses the board's buttons and loads damaged files, and checks what comes of it.
 - `make wavs` writes a WAV of every algorithm on a test signal.
 
 ## Crackles, levels and the log
@@ -466,16 +470,8 @@ Jaffedrone. A few seconds after it starts (once Wi-Fi is up), it asks GitHub for
 retrying every minute up to five times. If a newer version is out, a prompt comes up over the board
 while the sound carries on. **A** downloads it, checks it and swaps the new files in, then TrimFX
 restarts as the new version. **B** waits; **SETUP > UPDATES** offers it again, or checks by hand.
-An update never touches your preset slots, `state.txt`, `midimap.txt` or the log. A download that
+An update never touches your preset slots, `state.txt`, `midimap.txt`, `routing.txt`, `midiclock.txt` or the log. A download that
 fails or is damaged changes nothing. `TFX_UPDATE=0` in `launch.sh` turns the check off.
-
-For releases to reach installed copies, keep three things the same:
-- they must be full releases marked Latest, tagged `v<number>...` higher than the last (the release
-  workflow does this);
-- the package must stay named `TrimFX-mustardos.muxapp`;
-- the app must stay in its `TrimFX/` folder.
-
-`make update-test` (CI runs it) installs a fake release over a test folder, end to end.
 
 ## Releasing
 
@@ -492,8 +488,16 @@ website. The tag must look like `v1.2.3`. The release is built as that version (
 which the app compares with newer release tags, so there's no need to bump the source first. CI checks
 the package (aarch64, glibc 2.28 or older, the files inside, the version) and publishes a full release
 marked Latest (the updater reads GitHub's latest release, which skips pre-releases), with
-`TrimFX-mustardos.muxapp`, its SHA-256, and `.github/release-notes.md` as the notes. Running again for
+`TrimFX-mustardos.muxapp`, its SHA-256, the PDF manual, and `.github/release-notes.md` as the notes. Running again for
 the same tag replaces the files.
+
+For releases to reach installed copies, keep three things the same:
+- they must be full releases marked Latest, tagged `v<number>...` higher than the last (the release
+  workflow does this);
+- the package must stay named `TrimFX-mustardos.muxapp`;
+- the app must stay in its `TrimFX/` folder.
+
+`make update-test` (CI runs it) installs a fake release over a test folder, end to end.
 
 `TFX_VERSION` in `src/main.c` is only the version of untagged builds; keep it, and the **Latest
 release** line at the top, at the latest release so local builds don't offer an update to themselves

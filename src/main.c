@@ -68,18 +68,27 @@ static char patch_name[48] = "INIT";
 
 static void publish(const Patch *p)
 {
-    atomic_fetch_add_explicit(&pub_seq, 1, memory_order_acq_rel); /* odd: writing */
+    unsigned a = atomic_load_explicit(&pub_seq, memory_order_relaxed);
+    atomic_store_explicit(&pub_seq, a + 1, memory_order_relaxed); /* odd: writing */
+    atomic_thread_fence(memory_order_release);                    /* ... seen before any of the copy is */
     memcpy(&pub, p, sizeof pub);
-    atomic_fetch_add_explicit(&pub_seq, 1, memory_order_acq_rel);
+    atomic_store_explicit(&pub_seq, a + 2, memory_order_release);
 }
 
+/* 1 with the newest patch in *into; 0 (and *into as it was) if the UI was writing it: the last one stands */
 static int take(Patch *into)
 {
-    unsigned a = atomic_load_explicit(&pub_seq, memory_order_acquire);
-    if (a & 1) return 0;
-    memcpy(into, &pub, sizeof *into);
-    atomic_thread_fence(memory_order_acquire);
-    return atomic_load_explicit(&pub_seq, memory_order_relaxed) == a;
+    Patch t;
+    for (int tries = 0; tries < 3; tries++) {
+        unsigned a = atomic_load_explicit(&pub_seq, memory_order_acquire);
+        if (a & 1) continue;
+        memcpy(&t, &pub, sizeof t);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&pub_seq, memory_order_relaxed) != a) continue;
+        *into = t;
+        return 1;
+    }
+    return 0;
 }
 
 /* ================================================================ sound */
@@ -219,12 +228,30 @@ static void matrix_default(void)
     memcpy(matrix, D, sizeof matrix);
 }
 
-static void save_patch(const char *path, const Patch *p)
+/* v in 0..n-1, wrapping both ways */
+static int wrap(int v, int n) { return ((v % n) + n) % n; }
+
+/* a file the user keeps is written beside the old one and takes its place only once all of it is on the card:
+ * a full card leaves the old one whole. save_end: 0 done, -1 it couldn't be written */
+static FILE *save_begin(const char *path, char *tmp, size_t n)
 {
-    char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    snprintf(tmp, n, "%s.tmp", path);
+    return fopen(tmp, "w");
+}
+static int save_end(FILE *f, const char *tmp, const char *path)
+{
+    int ok = fflush(f) == 0 && !ferror(f) && fsync(fileno(f)) == 0;
+    ok &= fclose(f) == 0;
+    if (ok && rename(tmp, path) == 0) return 0;
+    unlink(tmp);
+    return -1;
+}
+
+static int save_patch(const char *path, const Patch *p)
+{
+    char tmp[620];
+    FILE *f = save_begin(path, tmp, sizeof tmp);
+    if (!f) return -1;
     fprintf(f, "# TrimFX %s\nname=%s\n", TFX_VERSION, patch_name);
     fprintf(f, "in_db=%g\nout_db=%g\ndry=%g\nbpm=%g\norder=%d\nroute=%d\n", p->in_db, p->out_db, p->dry, p->bpm, p->order, p->route);
     for (int m = 0; m < NMOD; m++) {
@@ -236,10 +263,7 @@ static void save_patch(const char *path, const Patch *p)
     for (int a = 0; a < NAX; a++)
         for (int s = 0; s < 2; s++)
             fprintf(f, "x%d.%d=%d,%d,%g\n", a, s, matrix[a][s].mod, matrix[a][s].param, matrix[a][s].depth);
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-    rename(tmp, path);
+    return save_end(f, tmp, path);
 }
 
 static int load_patch(const char *path, Patch *p)
@@ -257,24 +281,24 @@ static int load_patch(const char *path, Patch *p)
         v[strcspn(v, "\r\n")] = 0;
         int m, a, i, s;
         if (!strcmp(k, "name")) snprintf(patch_name, sizeof patch_name, "%s", v);
-        else if (!strcmp(k, "in_db")) p->in_db = strtof(v, NULL);
-        else if (!strcmp(k, "out_db")) p->out_db = strtof(v, NULL);
-        else if (!strcmp(k, "dry")) p->dry = strtof(v, NULL);
+        else if (!strcmp(k, "in_db")) p->in_db = clampf(strtof(v, NULL), -24.f, 24.f);
+        else if (!strcmp(k, "out_db")) p->out_db = clampf(strtof(v, NULL), -24.f, 24.f);
+        else if (!strcmp(k, "dry")) p->dry = clampf(strtof(v, NULL), 0.f, 1.f);
         else if (!strcmp(k, "bpm")) p->bpm = strtof(v, NULL);
-        else if (!strcmp(k, "order")) p->order = atoi(v) % NORDER;
+        else if (!strcmp(k, "order")) p->order = wrap(atoi(v), NORDER);
         else if (!strcmp(k, "route")) p->route = atoi(v) == ROUTE_SEND ? ROUTE_SEND : ROUTE_SERIES;
         else if (!strcmp(k, "sticks.matrix")) stick_matrix = atoi(v) != 0;
         else if (!strcmp(k, "sticks.latch")) stick_latch = atoi(v) != 0;
         else if (sscanf(k, "m%d.p%d.%d", &m, &a, &i) == 3) {
             if (m >= 0 && m < NMOD && a >= 0 && a < MAXALGO && i >= 0 && i < NPARAM) p->m[m].p[a][i] = clampf(strtof(v, NULL), 0.f, 1.f);
         } else if (sscanf(k, "m%d.%*s", &m) == 1 && m >= 0 && m < NMOD) {
-            if (strstr(k, ".algo")) p->m[m].algo = atoi(v) % eng_info(m)->nalgo;
+            if (strstr(k, ".algo")) p->m[m].algo = wrap(atoi(v), eng_info(m)->nalgo);
             else if (strstr(k, ".bypass")) p->m[m].bypass = atoi(v) != 0;
             else if (strstr(k, ".mix")) p->m[m].mix = clampf(strtof(v, NULL), 0.f, 1.f);
         } else if (sscanf(k, "x%d.%d", &a, &s) == 2 && a >= 0 && a < NAX && s >= 0 && s < 2) {
             Target t = {-1, 0, 0.f};
             if (sscanf(v, "%d,%d,%f", &t.mod, &t.param, &t.depth) == 3 && t.mod >= -1 && t.mod < NMOD && t.param >= -1 && t.param < NPARAM)
-                matrix[a][s] = t;
+                t.depth = clampf(t.depth, -1.f, 1.f), matrix[a][s] = t;
         }
     }
     fclose(f);
@@ -284,6 +308,14 @@ static int load_patch(const char *path, Patch *p)
 
 static void slot_path(char *out, int n, int slot) { snprintf(out, n, "%s/presets/slot%02d.txt", app_dir, slot + 1); }
 static void state_path(char *out, int n) { snprintf(out, n, "%s/state.txt", app_dir); }
+static int save_state(void)
+{
+    char path[600];
+    state_path(path, sizeof path);
+    int rc = save_patch(path, &base);
+    if (rc) perf_log("SAVE", "couldn't write %s: is the card full, or read-only?", path);
+    return rc;
+}
 
 static SDL_Surface *surf;
 
@@ -315,7 +347,7 @@ static Uint32 toast_until;
 static float sx[2], sy[2];     /* the sticks: x right, y up */
 static float hold_v[NAX];      /* HOLD: the stick values caught */
 static int hold_on;
-static float tap_t[4];
+static Uint32 tap_t[4];
 static int taps;
 static Uint32 last_change, saved_at;
 static int dirty;
@@ -474,38 +506,72 @@ static void save_slot(int slot)
     mkdir(path, 0755);
     slot_path(path, sizeof path, slot);
     if (!strcmp(patch_name, "INIT") || !*patch_name) snprintf(patch_name, sizeof patch_name, "SLOT %d", slot + 1);
-    save_patch(path, &base);
-    toast("SAVED TO SLOT %d", slot + 1);
+    if (save_patch(path, &base) == 0) toast("SAVED TO SLOT %d", slot + 1);
+    else toast("SLOT %d NOT SAVED: CARD FULL?", slot + 1), perf_log("SAVE", "couldn't write %s", path);
 }
 
 static void tap_tempo(void)
 {
-    float t = SDL_GetTicks() / 1000.f;
-    if (taps > 0 && t - tap_t[(taps - 1) & 3] > 2.f) taps = 0;
+    Uint32 t = SDL_GetTicks();
+    if (taps > 0 && t - tap_t[(taps - 1) & 3] > 2000) taps = 0;
     tap_t[taps & 3] = t;
     taps++;
     if (taps >= 2) {
         int n = taps > 4 ? 4 : taps;
-        float first = tap_t[(taps - n) & 3], last = tap_t[(taps - 1) & 3];
-        float bpm = 60.f * (n - 1) / (last - first);
+        Uint32 ms = t - tap_t[(taps - n) & 3];
+        float bpm = ms ? 60000.f * (n - 1) / ms : 0.f;
         if (bpm >= 40.f && bpm <= 240.f) { base.bpm = roundf(bpm * 10.f) / 10.f; changed(); }
     }
     toast("TAP  %.1f BPM", base.bpm);
 }
 
+static void load_factory(int k, const char *from)
+{
+    const char *nm = patch_factory(&base, k);
+    snprintf(patch_name, sizeof patch_name, "%s", nm);
+    matrix_default();
+    toast("%s: %s", from, nm);
+    changed();
+}
+
 static void load_factory_or_slot(int dir)
 {
-    preset_slot = (preset_slot + dir + 16) % 16;
+    preset_slot = wrap(preset_slot + dir, 16);
     char path[600];
     slot_path(path, sizeof path, preset_slot);
     if (access(path, R_OK) == 0) load_slot(preset_slot);
     else {
-        const char *nm = patch_factory(&base, preset_slot % NFACTORY);
-        snprintf(patch_name, sizeof patch_name, "%s", nm);
-        matrix_default();
-        toast("SLOT %d (FACTORY): %s", preset_slot + 1, nm);
-        changed();
+        char from[32];
+        snprintf(from, sizeof from, "SLOT %d (FACTORY)", preset_slot + 1);
+        load_factory(preset_slot % NFACTORY, from);
     }
+}
+
+/* the module's algorithm, d on (L2 / R2, MIDI) */
+static void algo_step(int m, int d)
+{
+    const ModInfo *mi = eng_info(m);
+    base.m[m].algo = wrap(base.m[m].algo + d, mi->nalgo);
+    toast("%s: %s", mi->name, mi->algo[base.m[m].algo]);
+    changed();
+}
+
+static void bypass_toggle(int m)
+{
+    base.m[m].bypass ^= 1;
+    toast("%s %s", eng_info(m)->name, base.m[m].bypass ? "BYPASSED" : "ON");
+    changed();
+}
+
+/* FREEZE: 0 the delay, 1 the reverb, 2 both (not kept: a freeze is played) */
+static void freeze_toggle(int which)
+{
+    if (which == 2) {
+        int f = !(base.freeze_dly && base.freeze_verb);
+        base.freeze_dly = base.freeze_verb = f;
+        toast("ALL %s", f ? "FROZEN" : "FLOWING");
+    } else if (which) base.freeze_verb ^= 1, toast("REVERB %s", base.freeze_verb ? "FROZEN" : "FLOWING");
+    else base.freeze_dly ^= 1, toast("DELAY %s", base.freeze_dly ? "FROZEN" : "FLOWING");
 }
 
 static int rows_now(void)
@@ -521,7 +587,7 @@ static int *sel_now(void) { return overlay ? &ov_sel[overlay] : &sel[col]; }
 static void set_col(int c)
 {
     int from = col;
-    col = (c + NCOL) % NCOL;
+    col = wrap(c, NCOL);
     if (col < COL_MASTER) focus_mod = col;
     else if (from < COL_MASTER) ret_col = from;
 }
@@ -600,10 +666,10 @@ static int clock_mode = CLK_FOLLOW;
 static void clock_path(char *out, int n) { snprintf(out, n, "%s/midiclock.txt", app_dir); }
 static void clock_save(void)
 {
-    char path[600];
+    char path[600], tmp[620];
     clock_path(path, sizeof path);
-    FILE *f = fopen(path, "w");
-    if (f) fprintf(f, "clock=%s\n", CLK_N[clock_mode]), fclose(f);
+    FILE *f = save_begin(path, tmp, sizeof tmp);
+    if (f) fprintf(f, "clock=%s\n", CLK_N[clock_mode]), save_end(f, tmp, path);
 }
 static void clock_load(void)
 {
@@ -791,13 +857,7 @@ static void press_a(void)
         case SR_AUDIO: uap_open(1); return;
         case SR_SAVE: save_slot(preset_slot); break;
         case SR_LOAD: load_slot(preset_slot); break;
-        case SR_FACTORY: {
-            const char *nm = patch_factory(&base, factory_pick);
-            snprintf(patch_name, sizeof patch_name, "%s", nm);
-            matrix_default();
-            toast("FACTORY: %s", nm);
-            changed();
-        } break;
+        case SR_FACTORY: load_factory(factory_pick, "FACTORY"); break;
         case SR_MIDI:
             overlay = OV_NONE;
             learn_on(1);
@@ -840,9 +900,7 @@ static void press_a(void)
         return;
     }
     /* the footswitch, from any knob of the pedal (DEEP is F1) */
-    base.m[col].bypass ^= 1;
-    toast("%s %s", eng_info(col)->name, base.m[col].bypass ? "BYPASSED" : "ON");
-    changed();
+    bypass_toggle(col);
 }
 
 /* ---------------------------------------------------------------- input */
@@ -1015,12 +1073,7 @@ static void button(BiButton b, int down)
     PnAction pa;
     int tap = (int)b < PN_COUNT && pn_button(&nav, (int)b, down, SDL_GetTicks(), &pa) && pa.kind == PN_TAP;
     if (b == BI_L2 && !down) { /* L2 alone: the algorithm back; L2 with another button: it was FINE */
-        if (tap) {
-            int m = focus_mod, na = eng_info(m)->nalgo;
-            base.m[m].algo = (base.m[m].algo - 1 + na) % na;
-            toast("%s: %s", eng_info(m)->name, eng_info(m)->algo[base.m[m].algo]);
-            changed();
-        }
+        if (tap) algo_step(focus_mod, -1);
         return;
     }
     if (!down) return;
@@ -1076,12 +1129,7 @@ static void button(BiButton b, int down)
         set_col(col < COL_MASTER ? COL_MASTER : ret_col);
         break;
     case BI_L2: break; /* the step back is on release, if L2 was tapped alone */
-    case BI_R2: {
-        int m = focus_mod, na = eng_info(m)->nalgo;
-        base.m[m].algo = (base.m[m].algo + 1) % na;
-        toast("%s: %s", eng_info(m)->name, eng_info(m)->algo[base.m[m].algo]);
-        changed();
-    } break;
+    case BI_R2: algo_step(focus_mod, 1); break;
     case BI_A: press_a(); break;
     case BI_B: case BI_X:
         if (overlay) { if (b == BI_B) overlay = OV_NONE; break; }
@@ -1090,8 +1138,8 @@ static void button(BiButton b, int down)
     case BI_Y: stick_toggle(2, -1); break;
     case BI_SELECT: tap_tempo(); break;
     case BI_START: save_slot(preset_slot); break;
-    case BI_L3: base.freeze_dly ^= 1; toast("DELAY %s", base.freeze_dly ? "FROZEN" : "FLOWING"); break;
-    case BI_R3: base.freeze_verb ^= 1; toast("REVERB %s", base.freeze_verb ? "FROZEN" : "FLOWING"); break;
+    case BI_L3: freeze_toggle(0); break;
+    case BI_R3: freeze_toggle(1); break;
     case BI_HOME: overlay = overlay ? OV_NONE : OV_SETUP; break;
     default: break;
     }
@@ -1144,13 +1192,12 @@ static void midimap_default(void)
 
 static void midimap_path(char *out, int n) { snprintf(out, n, "%s/midimap.txt", app_dir); }
 
-static void midimap_save(void)
+static int midimap_save(void)
 {
     char path[600], tmp[620];
     midimap_path(path, sizeof path);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    FILE *f = save_begin(path, tmp, sizeof tmp);
+    if (!f) return -1;
     fprintf(f, "# TrimFX MIDI map: channel (1-16 or *), cc<n> or note<n>, action, module, value. See docs/midi.md.\n");
     for (int i = 0; i < nmap; i++) {
         MidiMap *m = &mtab[i];
@@ -1158,8 +1205,7 @@ static void midimap_save(void)
         if (m->ch < 0) snprintf(ch, sizeof ch, "*"); else snprintf(ch, sizeof ch, "%d", m->ch + 1);
         fprintf(f, "%s %s%d %s %s %d\n", ch, m->note ? "note" : "cc", m->num, MA_NAME[(int)m->act], uses_mod(m->act) ? MM_NAME[m->mod + 2] : "-", m->arg);
     }
-    fclose(f);
-    rename(tmp, path);
+    return save_end(f, tmp, path);
 }
 
 static void midimap_load(void)
@@ -1174,15 +1220,18 @@ static void midimap_load(void)
         char ch[8], src[16], act[16], mod[16];
         int arg = 0;
         if (line[0] == '#' || sscanf(line, "%7s %15s %15s %15s %d", ch, src, act, mod, &arg) < 4) continue;
-        MidiMap m = {ch[0] == '*' ? -1 : (signed char)(atoi(ch) - 1), 0, 0, -1, -3, (signed char)arg};
-        if (!strncmp(src, "note", 4)) m.note = 1, m.num = (unsigned char)atoi(src + 4);
-        else if (!strncmp(src, "cc", 2)) m.num = (unsigned char)atoi(src + 2);
+        int chn = ch[0] == '*' ? 0 : atoi(ch), note = !strncmp(src, "note", 4), num;
+        if (note) num = atoi(src + 4);
+        else if (!strncmp(src, "cc", 2)) num = atoi(src + 2);
         else continue;
+        /* a line edited by hand: what isn't MIDI, or a value no action has, is left out */
+        if ((ch[0] != '*' && (chn < 1 || chn > 16)) || num < 0 || num > 127 || arg < -16 || arg > 16) continue;
+        MidiMap m = {(signed char)(chn - 1), (unsigned char)note, (unsigned char)num, -1, -3, (signed char)arg};
         for (int a = 0; a < MA_N; a++) if (!strcmp(act, MA_NAME[a])) m.act = (signed char)a;
         if (!strcmp(act, "MIX")) m.act = MA_MIX; /* LEVEL's old name, in an older midimap.txt */
         for (int k = 0; k < NMOD + 2; k++) if (!strcmp(mod, MM_NAME[k])) m.mod = (signed char)(k - 2);
         if (m.act >= 0 && !uses_mod(m.act)) m.mod = 0;
-        if (m.act < 0 || m.mod < -2 || m.ch > 15) continue;
+        if (m.act < 0 || m.mod < -2 || (m.act == MA_PARAM && (arg < 0 || arg >= NPARAM))) continue;
         mtab[nmap++] = m;
     }
     fclose(f);
@@ -1225,23 +1274,9 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
         base.m[mod].algo = a;
         toast("%s: %s", eng_info(mod)->name, eng_info(mod)->algo[a]);
     } break;
-    case MA_ALGOSTEP: {
-        if (mod < 0 || !rise) return;
-        int na = eng_info(mod)->nalgo;
-        base.m[mod].algo = (base.m[mod].algo + m->arg + na) % na;
-        toast("%s: %s", eng_info(mod)->name, eng_info(mod)->algo[base.m[mod].algo]);
-    } break;
-    case MA_BYPASS:
-        if (mod < 0 || !rise) return;
-        base.m[mod].bypass ^= 1;
-        toast("%s %s", eng_info(mod)->name, base.m[mod].bypass ? "BYPASSED" : "ON");
-        break;
-    case MA_FREEZE:
-        if (!rise) return;
-        if (m->arg == 2) { int f = !(base.freeze_dly && base.freeze_verb); base.freeze_dly = base.freeze_verb = f; toast("ALL %s", f ? "FROZEN" : "FLOWING"); }
-        else if (m->arg) { base.freeze_verb ^= 1; toast("REVERB %s", base.freeze_verb ? "FROZEN" : "FLOWING"); }
-        else { base.freeze_dly ^= 1; toast("DELAY %s", base.freeze_dly ? "FROZEN" : "FLOWING"); }
-        break;
+    case MA_ALGOSTEP: if (mod >= 0 && rise) algo_step(mod, m->arg); return;
+    case MA_BYPASS: if (mod >= 0 && rise) bypass_toggle(mod); return;
+    case MA_FREEZE: if (rise) freeze_toggle(m->arg); return;
     case MA_MASTER:
         switch (m->arg) {
         case 0: base.in_db = -24.f + 48.f * v; toast("IN %+.1f dB", base.in_db); break;
@@ -1252,7 +1287,7 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
         break;
     case MA_ORDER:
         if (!rise) return;
-        base.order = (base.order + m->arg + NORDER) % NORDER;
+        base.order = wrap(base.order + m->arg, NORDER);
         toast("ORDER %s", eng_order_name(base.order));
         break;
     case MA_PAGE: if (rise) { overlay = OV_NONE; set_col(col + m->arg); } return;
@@ -1260,16 +1295,7 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
     case MA_PRESET: if (rise) load_factory_or_slot(m->arg); return;
     case MA_SAVE: if (rise) save_slot(preset_slot); return;
     case MA_TAP: if (rise) tap_tempo(); return;
-    case MA_STICK:
-        if (!rise) return;
-        if (m->arg == 0) { stick_matrix ^= 1; toast("STICKS: %s", stick_matrix ? "MATRIX" : "FOCUS"); }
-        else if (m->arg == 1) { stick_latch ^= 1; toast("STICKS: %s", stick_latch ? "LATCH" : "SPRING"); }
-        else {
-            hold_on ^= 1;
-            if (hold_on) { float hv[NAX] = {sx[0], sy[0], sx[1], sy[1]}; memcpy(hold_v, hv, sizeof hv); }
-            toast("STICKS %s", hold_on ? "HELD" : "LIVE");
-        }
-        break;
+    case MA_STICK: if (rise) stick_toggle(m->arg, -1); return;
     case MA_JOG: {
         /* relative: 1..63 up, 65..127 down (two's complement); 64 nothing */
         int d = val < 64 ? val : val - 128;
@@ -1370,11 +1396,11 @@ static void midi_event(const MidiEv *e)
         /* the new one replaces whatever that CC / note did */
         for (int i = 0; i < nmap; i++)
             if (mtab[i].note == m.note && mtab[i].num == m.num && (mtab[i].ch < 0 || mtab[i].ch == m.ch)) mtab[i--] = mtab[--nmap];
-        if (nmap < MAXMAP) mtab[nmap++] = m;
-        midimap_save();
+        if (nmap == MAXMAP) { toast("THE MIDI MAP IS FULL (%d)", MAXMAP); return; }
+        mtab[nmap++] = m;
         char nm[64];
         learn_name(&m, nm, sizeof nm);
-        toast("LEARNED %s %d CH %d: %s", src ? "NOTE" : "CC", num, ch + 1, nm);
+        toast("LEARNED %s %d CH %d: %s%s", src ? "NOTE" : "CC", num, ch + 1, nm, midimap_save() ? " (NOT SAVED: CARD FULL?)" : "");
         return;
     }
     for (int i = 0; i < nmap; i++) {
@@ -1739,19 +1765,19 @@ static void pedal(int x, int m, int pass)
     if (pass) {
         if (route_which() != RP_CHAIN) {
             /* routed: the module's input and output, under the name (as MASTER's IN / OUT), green / amber / red */
-                for (int k = 0; k < 2; k++) {
-                    float lv = k ? vu_lane_out[m] : vu_lane_in[m], db = lin2db(lv + 1e-9f);
-                    int seg = 16, lit = (int)(clampf((db + 48.f) / 48.f, 0.f, 1.f) * seg + 0.5f);
-                    int my = y + 32 + k * 15, bx = x + 50, bw = PED_W - 50 - 14;
-                    float sw = (float)bw / seg;
-                    stamp(x + 14, my - 9, k ? "OUT" : "IN", 0, 0);
-                    gfx_fill(bx - 2, my - 2, bw + 4, 10, 0x101114);
-                    for (int g = 0; g < seg; g++) {
-                        float sdb = -48.f + 48.f * (g + 1) / seg;
-                        uint32_t on = sdb > -3.f ? 0xff3a2a : sdb > -12.f ? 0xffb020 : 0x3ad06a;
-                        gfx_fill(bx + (int)(g * sw), my, (int)sw - 1, 6, g < lit ? on : gfx_mix(0x101114, on, 0.18f));
-                    }
+            for (int k = 0; k < 2; k++) {
+                float lv = k ? vu_lane_out[m] : vu_lane_in[m], db = lin2db(lv + 1e-9f);
+                int seg = 16, lit = (int)(clampf((db + 48.f) / 48.f, 0.f, 1.f) * seg + 0.5f);
+                int my = y + 32 + k * 15, bx = x + 50, bw = PED_W - 50 - 14;
+                float sw = (float)bw / seg;
+                stamp(x + 14, my - 9, k ? "OUT" : "IN", 0, 0);
+                gfx_fill(bx - 2, my - 2, bw + 4, 10, 0x101114);
+                for (int g = 0; g < seg; g++) {
+                    float sdb = -48.f + 48.f * (g + 1) / seg;
+                    uint32_t on = sdb > -3.f ? 0xff3a2a : sdb > -12.f ? 0xffb020 : 0x3ad06a;
+                    gfx_fill(bx + (int)(g * sw), my, (int)sw - 1, 6, g < lit ? on : gfx_mix(0x101114, on, 0.18f));
                 }
+            }
         }
         /* the level, a thin bar under the readout */
         float t = clampf((lin2db(vu_mod[m] + 1e-9f) + 48.f) / 48.f, 0.f, 1.f);
@@ -2229,6 +2255,7 @@ static uint64_t box_hash(int k, int m)
         const ModState *ms = &base.m[m];
         int a = ms->algo;
         h = hmix(h, sel[m]), h = hmix(h, a), h = hmix(h, ms->bypass), h = hmix(h, q(ms->mix)), h = hmix(h, q(live.m[m].mix));
+        h = hmix(h, q(base.bpm)); /* a readout locked to the tempo says its time */
         h = hmix(h, m == M_DELAY ? base.freeze_dly : m == M_VERB ? base.freeze_verb : 0);
         for (int p = 0; p < NBOARD; p++) h = hmix(h, q(ms->p[a][p])), h = hmix(h, q(live.m[m].p[a][p]));
         for (int ax = 0; ax < NAX; ax++)
@@ -2454,6 +2481,7 @@ static void tour(const char *path)
 {
     Patch keep = base;
     patch_factory(&base, 2);
+    uar_fill_chain(&routing, NMOD); /* whatever routing.txt says here */
     snprintf(patch_name, sizeof patch_name, "PS RITUAL");
     sx[0] = 0.55f; sy[0] = 0.35f; sx[1] = -0.4f; sy[1] = 0.6f;
     vu_in[0] = vu_in[1] = 0.3f; vu_out[0] = 0.5f; vu_out[1] = 0.45f;
@@ -2541,6 +2569,66 @@ static void nav_is(const char *what, int c, int s)
     nav_fails += !ok;
 }
 static void nav_check(const char *what, int ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); nav_fails += !ok; }
+static void nav_write(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (f) fputs(text, f), fclose(f);
+}
+/* the files: a preset or a MIDI map edited by hand, or cut short, can't put anything out of range; a save that
+ * can't be written says so and leaves no trace */
+static void nav_files(void)
+{
+    char dir[512], path[600];
+    snprintf(dir, sizeof dir, "%s", app_dir);
+    snprintf(app_dir, sizeof app_dir, "%.480s/navtest", dir);
+    mkdir(app_dir, 0755);
+    Patch p, was = base;
+    state_path(path, sizeof path);
+    nav_write(path, "in_db=900\nout_db=-900\ndry=7\norder=-1\nm1.algo=-3\nm2.algo=99\nm3.mix=5\nx0.0=1,2,40\nx1.0=1,99,1\n");
+    nav_check("a bad preset loads", load_patch(path, &p) == 0);
+    nav_check("... its levels in range", p.in_db == 24.f && p.out_db == -24.f && p.dry == 1.f && p.m[M_VERB].mix == 1.f);
+    nav_check("... its order and algorithms too", p.order >= 0 && p.order < NORDER && p.m[M_MOD].algo >= 0 && p.m[M_MOD].algo < eng_info(M_MOD)->nalgo &&
+                                                      p.m[M_DELAY].algo >= 0 && p.m[M_DELAY].algo < eng_info(M_DELAY)->nalgo);
+    nav_check("... and the matrix", matrix[0][0].depth == 1.f && matrix[1][0].param < NPARAM);
+    base.in_db = 3.f;
+    nav_check("the state saves", save_state() == 0 && load_patch(path, &p) == 0 && p.in_db == 3.f);
+
+    midimap_path(path, sizeof path);
+    nav_write(path, "* cc21 PARAM MOD -5\n* cc22 PARAM MOD 99\n0 cc23 LEVEL MOD 0\n17 cc24 LEVEL MOD 0\n* cc300 LEVEL MOD 0\n"
+                    "3 cc25 ALGOSTEP MOD -16\n* note60 ORDER - -9\n");
+    midimap_load();
+    nav_check("a bad MIDI map: only its good lines", nmap == 2 && mtab[0].ch == 2 && mtab[1].note);
+    for (int i = 0; i < 9; i++) midi_apply(&mtab[0], 2, 127, 1), midi_apply(&mtab[1], 0, 127, 1);
+    nav_check("... and big steps wrap", base.order >= 0 && base.order < NORDER && base.m[M_MOD].algo >= 0 && base.m[M_MOD].algo < eng_info(M_MOD)->nalgo);
+
+    while (nmap < MAXMAP) mtab[nmap++] = (MidiMap){15, 1, 127, MA_TAP, 0, 0};
+    set_col(COL_MOD), sel[COL_MOD] = R_MIX, overlay = OV_NONE;
+    learn_on(1);
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 99, .val = 64});
+    nav_check("LEARN with the map full says so", nmap == MAXMAP && strstr(toast_msg, "FULL"));
+    learn_on(0);
+    midimap_default();
+
+    /* a folder that isn't there stands for a card that can't be written */
+    snprintf(app_dir, sizeof app_dir, "%.480s/navtest/none", dir);
+    nav_check("a save that can't be written fails", save_state() != 0 && midimap_save() != 0);
+    snprintf(app_dir, sizeof app_dir, "%s", dir);
+
+    /* the engine's guard, as this build's flags compile it */
+    static const uint32_t BITS[] = {0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u, 0x47c35000u};
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof BITS / sizeof *BITS; i++) {
+        volatile uint32_t v = BITS[i];
+        uint32_t u = v;
+        float x;
+        memcpy(&x, &u, sizeof x);
+        bad += sane(x);
+    }
+    nav_check("the engine's guard stops NaN, Inf and 1e5", !bad && sane(0.f) && sane(-1.f) && sane(9999.f));
+    base = was;
+    matrix_default();
+}
+
 static int nav_test(void)
 {
     pn_init(&nav);
@@ -2602,6 +2690,7 @@ static int nav_test(void)
     nav_tap(BI_B);
     nav_check("B closes it", overlay == OV_NONE);
     uar_fill_chain(&routing, NMOD);
+    nav_files();
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
     return nav_fails ? 1 : 0;
 }
@@ -2792,9 +2881,7 @@ int main(int argc, char **argv)
 
         /* the state, a couple of seconds after the last change */
         if (dirty && t0 - last_change > 2000 && t0 - saved_at > 2000) {
-            char sp[600];
-            state_path(sp, sizeof sp);
-            save_patch(sp, &base);
+            if (save_state()) toast("SETTINGS NOT SAVED: CARD FULL?");
             dirty = 0;
             saved_at = t0;
         }
@@ -2829,18 +2916,14 @@ int main(int argc, char **argv)
         perf_frame((uint64_t)(SDL_GetTicks() - t0) * 1000);
     }
 
-    {
-        char sp[600];
-        state_path(sp, sizeof sp);
-        save_patch(sp, &base);
-    }
+    save_state();
     ua_stop();
-    engine_free(eng);
     ringleds_close();
     mcio_stop();
     midi_close();
     bi_switch_close();
-    perf_close();
+    perf_close(); /* its last lines read the engine's levels (log_input): the engine goes after it */
+    engine_free(eng);
     SDL_Quit();
     return update_status()->state == UP_INSTALLED ? RELAUNCH_STATUS : 0; /* launch.sh starts the new version */
 }

@@ -1,11 +1,14 @@
 TrimFX, a four-module FX chain (TONE → MOD → DELAY → REVERB) for a USB FX send on the TrimUI Brick Pro,
 Brick and Brick Hammer running MustardOS. The Brick Pro's two sticks play the effects as X/Y pads.
 
+**The manual:** `TrimFX-manual.pdf` below is this version's manual (every control, algorithm and page, with
+screens, and the MIDI map), made from the README at this release.
+
 **Install on MustardOS**
 
 Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, install it from
 **Applications → Archive Manager**, then open **Applications → TrimFX**. Installing over an older
-version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt` and the log. Installed copies
+version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt`, `routing.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
 **iPad over USB (brickio)**: plug the Brick's bottom USB-C port into an iPad, then set **IPAD USB** in the audio pop-up to RECORD (iPad apps such as AUM or GarageBand record the Brick's output) or SAMPLE (the iPad's audio comes in as the Brick's input). MIDI runs both ways in either setting. One audio direction at a time is the Brick's hardware limit. OFF gives the port back. Tested on the Brick Pro.
@@ -24,7 +27,7 @@ hold L2 for fine steps, and L2 tapped alone steps the pedal's algorithm back.
 - USB MIDI alongside, over a hub too: a Korg nanoKONTROL Studio template, and MIDI LEARN.
 
 **The effects**
-- Several algorithms per module, each with its own DEEP page (F1 / F2 cycle the pages), among them the
+- Several algorithms per module, each with its own DEEP pop-up (F1 opens it), among them the
   TEMPLE and NEBULA reverbs and the PRISM and ERODE delays.
 - Algorithm changes clear their memory off the audio thread, so changing one doesn't click.
 - Level meters for input and output, the sticks' rings and the top bar showing the effects.

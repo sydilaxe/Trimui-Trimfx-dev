@@ -5,6 +5,9 @@
 #   make test         the engine tests (every algorithm; ASan/UBSan)
 #   make shots        desktop screenshots of every page -> build/shots/
 #   make wavs         a WAV of every algorithm on a test signal -> build/wavs/
+#   make navtest      press the board's buttons, load bad files, and check what comes of it
+#   make manual       the manual as a PDF, from README.md and docs/midi.md with the app's screens -> build/TrimFX-manual.pdf
+#                     (needs pip install markdown-it-py, and Chrome or Chromium)
 #   make update-test  install a fake release over a test app folder, the way the app updates itself
 #   make install SD=/path/to/card
 # zig: ZIG=/path/to/zig, or `pip install ziglang==0.14.1` (used as `python3 -m ziglang`)
@@ -114,6 +117,10 @@ shots: build/desktop/$(APP)
 	@mkdir -p build/shots
 	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy TFX_SHOT=build/shots/trimfx TFX_DIR=build build/desktop/$(APP)
 
+# the PDF manual, for the release: README.md for players, docs/midi.md, and the screens just drawn
+manual: shots
+	python3 tools/manual.py --version $(VERSION) --shots build/shots --out build/$(NAME)-manual.pdf
+
 # the USB port probe's isochronous test (probe-gadget.sh runs it; brickio's tools/probe-iso.c)
 build/trimui/probe-iso: tools/probe-iso.c
 	@mkdir -p build/trimui
@@ -126,7 +133,7 @@ build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(she
 	mkdir -p build/mux/$(NAME)
 	cp -r Apps/$(NAME)/. build/mux/$(NAME)/
 	cp -r mustardos/. build/mux/$(NAME)/
-	rm -f build/mux/$(NAME)/state.txt build/mux/$(NAME)/log.txt build/mux/$(NAME)/midimap.txt build/mux/$(NAME)/audio.txt build/mux/$(NAME)/presets/slot*.txt
+	rm -f build/mux/$(NAME)/state.txt build/mux/$(NAME)/log.txt build/mux/$(NAME)/midimap.txt build/mux/$(NAME)/audio.txt build/mux/$(NAME)/routing.txt build/mux/$(NAME)/midiclock.txt build/mux/$(NAME)/ringleds_saved.txt build/mux/$(NAME)/presets/slot*.txt
 	cp build/trimui/$(APP) build/mux/$(NAME)/$(APP)
 	cp build/trimui/probe-iso build/mux/$(NAME)/probe-iso
 	cp lib/brickio/kmod/snd-usb-audio-bk.ko lib/brickio/kmod/usb_f_uac2_bk.ko lib/brickio/kmod/usb_f_midi_bk.ko lib/brickio/kmod/bk-usb-audio.sh build/mux/$(NAME)/ # brickio's newer USB audio driver (<APP>_DRIVER=bk in launch.sh loads it), and its script
@@ -149,4 +156,4 @@ version:
 	@echo $(VERSION)
 clean:
 	rm -rf build
-.PHONY: all desktop test navtest update-test wavs shots package install version clean
+.PHONY: all desktop test navtest update-test wavs shots manual package install version clean
