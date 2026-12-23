@@ -65,7 +65,7 @@ at once. On the Brick Pro, the stick rings light up as you push.
 
 ## The pedalboard
 
-Everything is on one screen: a board of raw-aluminium boxes with hand-stamped lettering, in signal order:
+Everything is on one screen: a board of raw-aluminium boxes with black lettering, in signal order:
 - **Four pedals**: TONE, MOD, DELAY and REVERB.
 - **A master box**: IN and OUT gain, DRY, TEMPO, ORDER, ROUTE and PRESET, the IN / OUT lights, three mini toggles
   for the sticks (M matrix, L latch, H hold) and the two joysticks.

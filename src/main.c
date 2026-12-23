@@ -1499,11 +1499,11 @@ static void xy_pad(int x, int y, int sz, float bx, float by, float lx, float ly,
 
 /* ---------------------------------------------------------------- knobs and sliders */
 /* ---------------------------------------------------------------- the board's look: raw-aluminium
- * boxes with hand-stamped lettering, black knurled knobs with a pointer nub, chrome footswitches,
+ * boxes with black lettering, black knurled knobs with a pointer nub, chrome footswitches,
  * a Dymo-tape readout, and two joystick gimbals on the master box for the sticks. */
 #define ALU 0xc4c6c7         /* sandblasted aluminium */
-#define INK 0x26272a         /* stamped letters */
-#define INK_LIGHT 0xe9eaeb   /* the stamp's lit edge */
+#define INK 0x08090a         /* the lettering */
+#define INK_LIGHT 0xe9eaeb   /* the lit edge of a dot punched in the metal */
 #define ACCENT 0xff9a1f      /* what is selected */
 #define BOARD 0x15171d
 #define KNOB_A0 (0.75f * TFX_PI)   /* 7:30 */
@@ -1564,20 +1564,14 @@ static void make_bg(void)
     }
 }
 
-/* hand-stamped letters: each one a little off line, pressed in (dark, with a lit lower edge) */
+/* lettering on the metal: solid black, dead straight, so it can be read at arm's length */
 static int stamp(int x, int y, const char *s, int big, int spacing)
 {
     int font = big ? FONT_LARGE : FONT_SMALL, cw = (big ? 16 : 9) + spacing;
     char ch[2] = {0, 0};
-    uint32_t seed = 0;
-    for (const char *p = s; *p; p++) seed = seed * 31 + (uint8_t)*p;
     for (int i = 0; s[i]; i++) {
-        if (s[i] == ' ') continue;
-        uint32_t h = hash32(seed + (uint32_t)i * 977u);
-        int dy = (int)(h % 4) - 1, dx = (int)((h >> 4) % 3) - 1;
         ch[0] = s[i];
-        gfx_text(x + i * cw + dx + 1, y + dy + 1, ch, INK_LIGHT, font);
-        gfx_text(x + i * cw + dx, y + dy, ch, (h >> 9) % 5 ? INK : 0x45474b, font);
+        gfx_text(x + i * cw, y, ch, INK, font);
     }
     return (int)strlen(s) * cw;
 }

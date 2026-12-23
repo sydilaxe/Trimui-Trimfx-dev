@@ -130,7 +130,8 @@ int gfx_text(int x, int y, const char *s, uint32_t c, int font)
                 int px = x + i, a = g[j * gw + i];
                 if (a && px >= 0 && px < SCREEN_W) {
                     uint32_t *p = fb + py * SCREEN_W + px;
-                    *p = blend(*p, c, a);
+                    a = a * 13 / 10; /* a little heavier: a thin stroke is still solid */
+                    *p = blend(*p, c, a > 255 ? 255 : a);
                 }
             }
         }
