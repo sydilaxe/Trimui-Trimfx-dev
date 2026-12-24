@@ -24,8 +24,10 @@ DSP      := src/engine.c src/tone.c src/modu.c src/spectra.c src/delay.c src/ver
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
             lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c lib/brickio/padnav.c \
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
-            lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c lib/brickio/namepop.c
-SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/update.c lib/brickio/https.c lib/brickio/appupdate.c $(BRICKIO)
+            lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c \
+            lib/brickio/blink.c lib/brickio/blinkio.c lib/brickio/blinkauto.c lib/brickio/perflog.c \
+            lib/brickio/https.c lib/brickio/appupdate.c lib/brickio/namepop.c
+SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/ringleds.c src/gfx.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
 CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
@@ -33,8 +35,8 @@ CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-in
 HOST_CC  ?= cc
 .DEFAULT_GOAL := all
 
-# --- Mbed TLS (Apache-2.0) for the updater's HTTPS (brickio's https.c), from a pinned release, not committed; each
-# toolchain builds its own libmbedtls.a from it
+# --- Mbed TLS (Apache-2.0) for the updater's HTTPS, from a pinned release, not committed; each toolchain
+# builds its own libmbedtls.a from it (brickio's lib/brickio/tools/mbedtls.mk)
 include lib/brickio/tools/mbedtls.mk
 
 build/zig/libmbedtls.a: $(MBED_SRC)
@@ -91,10 +93,10 @@ test: build/test_engine build/test_aring build/test_duplex
 	build/test_duplex
 
 # the host updater: what the app does on A, from the command line (src/main_update.c)
-UPD_SRC := lib/brickio/https.c lib/brickio/appupdate.c src/update.c src/main_update.c
-build/trimfx_update: $(UPD_SRC) lib/brickio/https.h lib/brickio/appupdate.h src/update.h build/host/libmbedtls.a
+UPDATER := lib/brickio/https.c lib/brickio/appupdate.c src/update.c src/main_update.c
+build/trimfx_update: $(UPDATER) lib/brickio/https.h lib/brickio/appupdate.h src/update.h build/host/libmbedtls.a
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DTFX_VERSION='"$(VERSION)"' $(MBED_INC) -Ilib/brickio -o $@ \
-		$(UPD_SRC) build/host/libmbedtls.a -lpthread
+		$(UPDATER) build/host/libmbedtls.a -lpthread
 update-test: build/trimfx_update
 	sh tools/update_test.sh
 wavs: build/bench_engine
