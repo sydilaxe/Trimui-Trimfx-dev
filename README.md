@@ -80,6 +80,8 @@ preset) and **MORPH** is how far along you are: knobs and levels glide, and algo
 over half way. A on MORPH goes straight across. Put it on a stick (MATRIX mode, on the STICKS page), under a modulator,
 or on a keyboard's **modulation wheel** (CC 1).
 
+**LOOP** (under MORPH in the list MOVES steps through) can be moved too, by a modulator or a stick.
+
 A knob that a modulator moves carries its tag (M1, M2, M3) on the board. All of it is saved with the preset.
 
 ## On the screen
@@ -93,7 +95,7 @@ at once. On the Brick Pro, the stick rings light up as you push.
 
 Everything is on one screen: a board of raw-aluminium boxes with black lettering, in signal order:
 - **Four pedals**: TONE, MOD, DELAY and REVERB.
-- **A master box**: IN and OUT gain, DRY, TEMPO, ORDER, ROUTE and PRESET, the IN / OUT lights, three mini toggles
+- **A master box**: IN and OUT gain, DRY, LOOP, TEMPO, ORDER, ROUTE and PRESET, the IN / OUT lights, three mini toggles
   for the sticks (M matrix, L latch, H hold) and the two joysticks.
 
 Each pedal has:
@@ -117,15 +119,16 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro; L1 / R1 go from on
 | D-pad | **Move only.** Each pedal is two knobs wide and three high (the 4 big knobs, then ALGORITHM and LEVEL), and the rows line up across the board: ←→ walk along a row and on into the next pedal, past REVERB into MASTER (← goes back to the knob you left). ↑↓ move within the pedal, wrapping round; on MASTER they run down the list and on to the M L H toggles |
 | X / B | Turn the chosen control up / down (hold to speed up). On ALGORITHM: the next / previous algorithm. On a toggle: up (1) / down (0) |
 | Hold L2 + X / B | Fine steps |
-| A | The footswitch of the pedal you are on (bypass), at once, from any of its knobs. On MASTER rows: open SETUP / STICKS, save to the slot, flip a toggle |
+| A | The footswitch of the pedal you are on (bypass), at once, from any of its knobs. **Tap** it and it stays; **hold** it and the pedal is on (or off) only until you let go. On MASTER rows: open SETUP / STICKS, save to the slot, flip a toggle |
 | F1 | The pop-up of where you are: the pedal's DEEP page, or SETUP on MASTER. Again: close it |
 | F2 | Jump to MASTER, and back to the knob you were on |
 | L1 / R1 | Previous / next pedal (then MASTER), staying on the same knob. In an overlay: switch between SETUP, STICKS and MOTION, or the box on DEEP |
 | B (in an overlay) | Close it. In the overlays ↑↓ choose a row and ←→ change it |
-| Y | HOLD the sticks |
+| Y | HOLD the sticks. On MASTER's PRESET: name the preset (see [Presets](#presets)) |
 | L2 / R2 | Tapped on its own: the previous / next algorithm of the pedal, as it is let go |
 | R2 + L1 / R2 + R1 | **Undo / redo** the last 32 changes (see [Undo and A/B](#undo-and-ab)) |
 | R2 + Y | **A/B**: over to the other board, and back. R2 + A makes the other the same as this one |
+| R2 + D-pad | The **throws**, for as long as you hold them (see [Throws](#throws)) |
 | R2 + START | **Record** what goes out to the card, and end it (see [Recording](#recording)) |
 | L3 / R3 | FREEZE the delay / the reverb |
 | SELECT | Tap tempo (RHYTHM, STUTTER). Hold for a second: MIDI LEARN on / off |
@@ -135,6 +138,27 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro; L1 / R1 go from on
 | Hold MENU | The audio pop-up: devices, buffer, latency test, audio mode, driver (see [Crackles, levels and the log](#crackles-levels-and-the-log)) |
 
 ![The STICKS overlay: the matrix and the sticks](docs/screen-sticks.png)
+
+## Throws
+
+Hold **R2** and a direction, from any page, to play the effects. Nothing on the board changes: let go and it is as it was.
+
+| R2 + | While held |
+|---|---|
+| ← | **Delay throw**: the DELAY pedal the other way round. Leave it bypassed and throw a word or a snare into it; it rings on after you let go |
+| → | **Reverb throw**: the same for REVERB |
+| ↑ | **Build**: the delay's FEEDBACK and the reverb's DECAY climb over two seconds, and fall back when you let go |
+| ↓ | **Drop**: the input and DRY are shut, and only the tails ring on |
+
+You can let go of R2 and keep the direction held. On the template the throws are MUTE 7 and 8 and REC 7 and 8 (CC 57, 58, 67, 68), and MIDI LEARN puts
+them on any pad: R2 + the direction, then the pad.
+
+## Loop
+
+**MASTER > LOOP** sends what the effects make back into TONE, so the reverb is saturated, folded or crushed and goes round
+again. A little thickens the tail. From about half way it can sustain itself, and at the top it sings on for as long as you leave it: a limiter in the
+loop keeps its level in bounds. It works with the CHAIN routing, and does nothing while MOD, DELAY and REVERB are all bypassed. It
+is a good thing to put on a stick (MATRIX mode) or under FOLLOW INPUT.
 
 ## Undo and A/B
 
@@ -172,7 +196,7 @@ same lights.
 ## MIDI control (Korg nanoKONTROL Studio)
 
 Plug a USB MIDI controller in (through a hub, with the audio interface) and it is picked up within two
-seconds. The **TRIMFX template** for the Korg nanoKONTROL Studio puts 36 controls on hardware: the
+seconds. The **TRIMFX template** for the Korg nanoKONTROL Studio puts 40 controls on hardware: the
 8 knobs are the eight parameters of a box, the 8 faders are the four LEVELs, IN, DRY, OUT and TEMPO,
 and the buttons are the footswitches, freezes, algorithm steps, pages, presets, tap and save.
 Scene 1 follows the page on screen; scenes 2-5 are TONE, MOD, DELAY and REVERB, so all 32 parameters
@@ -224,6 +248,7 @@ Each runs a look-ahead limiter, and FILTER / CRUSH come from its crush page.
 | LIQUID | **SPEED, INTENSITY, THROB, VIBRATO**, CENTRE, FEEDBACK, STEREO, WARMTH | a photocell vibe whose lamp glows and fades unevenly |
 | TIDE | **RATE, DEPTH, ENV>RATE, HARMONIC**, CROSSOVER, SHAPE, PAN, ENV>DEPTH | a harmonic tremolo that speeds up (or deepens) as you play harder |
 | STRINGS | **Q, FEEDBACK, SPECTRUM, SCAN**, SCAN RATE, STEREO, WARP, VACTROL | Jürgen Haible's String Filter: 40 fixed band-passes (below) |
+| SPECTRAL | **BLUR, RIPPLE, SPEED, THIN**, BANDS, SHARP, STEREO, SCATTER | the sound taken apart into 1024 bands (below) |
 
 **TRIPLE** follows the PS-3100 / 3200 resonators:
 - Three resonant band-passes in parallel. Each resonator's resonance is held back by a soft,
@@ -248,6 +273,14 @@ Each runs a look-ahead limiter, and FILTER / CRUSH come from its crush page.
 - Two additions that aren't on the board:
   - **SCAN** moves a formant window across the bands.
   - **WARP** scales all forty frequencies together.
+
+**SPECTRAL** works on the sound's spectrum rather than the sound:
+- **BLUR** lets each band linger, up to 5 seconds, at the pitch it had: chords melt into each other.
+- **RIPPLE** cuts waves into the spectrum, and **SPEED** makes them rise or fall for ever (still in the middle). **BANDS**
+  is how many there are to the octave, **SHARP** how narrow, **STEREO** how far apart left and right are.
+- **THIN**, to the right, keeps only the tones, like glass; to the left, only the breath and noise between them.
+- **SCATTER** lets each band take the new sound only now and then, so it sparkles.
+- What comes out is 43 ms late, which an effect like this needs to hear pitch.
 
 ### DELAY
 
@@ -325,6 +358,7 @@ TRIPLE keeps all eleven of its own.
 | ORBIT | SYNC, DARKEST, SAT RATIO |
 | LIQUID | SYNC, CELLS (how unmatched the photocells are), LAMP SPEED |
 | TIDE | SYNC, ENV SPEED, SLOPE |
+| SPECTRAL | SYNC (SPEED's, in its direction) |
 | STRINGS | SCAN SYNC, SPLIT (odd / even as on the boards, lows / highs, all centre), SCAN WIDTH, VAC ATTACK |
 
 | DELAY | DEEP |
@@ -359,7 +393,9 @@ TRIPLE keeps all eleven of its own.
 ## Presets
 
 - **START** saves to the current slot (1-16) as `presets/slotNN.txt`, in plain text.
-- **MASTER > SLOT** (X / B) or a MIDI controller's MARKER < > steps through the slots, and a **MIDI program change** (1-16, any channel) goes straight to one. An empty slot plays one of the 8 factory presets: DREAM SEND,
+- **Y on MASTER > PRESET** (or on SAVE or LOAD in SETUP) names the preset. The name goes into the slot at once and leaves its saved
+  settings alone; an empty slot is saved to as well.
+- **MASTER > PRESET** (X / B) or a MIDI controller's MARKER < > steps through the slots, and a **MIDI program change** (1-16, any channel) goes straight to one. An empty slot plays one of the 8 factory presets: DREAM SEND,
   ASCENSION, PS RITUAL, DUST TAPE, BLOOM CATHEDRAL, STATION CHANT, FULL WET CLOUD and MIRROR WORLD.
 - The whole state, including the stick matrix and MOTION, is kept in `state.txt` and comes back at the next
   start.

@@ -37,6 +37,8 @@ the controller once with KONTROL Editor:
 | MUTE 1-4 | 51-54 | Previous algorithm of TONE, MOD, DELAY, REVERB |
 | MUTE 5 / REC 5 | 55 / 65 | Previous / next chain ORDER |
 | MUTE 6 | 56 | Sticks: FOCUS / MATRIX |
+| MUTE 7-8 | 57-58 | While held: DELAY throw, REVERB throw |
+| REC 7-8 | 67-68 | While held: BUILD, DROP |
 | REC 1-4 | 61-64 | Next algorithm of TONE, MOD, DELAY, REVERB |
 | SELECT 1-5 | 71-75 | Show TONE, MOD, DELAY, REVERB, MASTER |
 | TRACK < > | 81 / 82 | Previous / next page |
@@ -60,11 +62,11 @@ mapped in one go:
 
 1. Choose what to map:
    - a control on the board, with the D-pad: a knob, a slider, LEVEL, ALGORITHM, or on
-     MASTER IN / OUT / DRY / TEMPO / ORDER / SLOT; or a setting on a DEEP page (open the page
+     MASTER IN / OUT / DRY / LOOP / TEMPO / ORDER / SLOT; or a setting on a DEEP page (open the page
      first, then hold SELECT);
    - or press the button whose job it should do: **A** the box's footswitch, **L3 / R3** freeze
      the delay / reverb, **X** LATCH, **Y** HOLD, **SELECT** tap tempo, **START** save,
-     **L2 / R2** the box's previous / next algorithm.
+     **L2 / R2** the box's previous / next algorithm, **R2 + the D-pad** a throw.
 2. Move a knob, fader or pad on the controller. That CC or note, on that channel, now does it.
    (It keeps turning the same thing while you turn it; choose the next control to learn another.)
 3. **B** (or SELECT held again) ends learning.
@@ -85,9 +87,9 @@ The map is then kept in `midimap.txt` beside the app, one line per mapping, and 
 ```
 
 Actions: `PARAM` (value: parameter 0-7), `LEVEL` (`MIX` in an older map is read as LEVEL), `ALGO`, `ALGOSTEP` (value: -1 / 1), `BYPASS`,
-`FREEZE` (0 delay, 1 reverb, 2 both), `MASTER` (0 IN, 1 OUT, 2 DRY, 3 TEMPO), `ORDER` (-1 / 1),
+`FREEZE` (0 delay, 1 reverb, 2 both), `MASTER` (0 IN, 1 OUT, 2 DRY, 3 TEMPO, 4 LOOP), `ORDER` (-1 / 1),
 `PAGE` (-1 / 1), `PAGETO` (0-4), `PRESET` (-1 / 1), `SAVE`, `TAP`, `STICK` (0 matrix, 1 latch,
-2 hold), `JOG`, `MORPH` (how far the board is along to MOTION's other preset; the template has it on CC 1, the
+2 hold), `JOG`, `THROW` (0 delay, 1 reverb, 2 build, 3 drop: while the button or note is held), `MORPH` (how far the board is along to MOTION's other preset; the template has it on CC 1, the
 modulation wheel). A program change (1-16, any channel) loads that slot; it isn't in the map. Modules: `TONE`, `MOD`, `DELAY`, `VERB`, `PAGE` (the one on screen), `CHAN`
 (by channel: 1 the one on screen, 2-5 TONE..REVERB), `-` for actions without one.
 **SETUP > MIDI MAP** (A) deletes `midimap.txt` and goes back to the template.

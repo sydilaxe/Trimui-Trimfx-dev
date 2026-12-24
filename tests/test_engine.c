@@ -506,6 +506,7 @@ int main(int argc, char **argv)
             {MO_SPIRAL, 8, offsetof(Modu, slfo), "SPIRAL"},  {MO_CHOIR, 8, offsetof(Modu, fph), "CHOIR"},
             {MO_ORBIT, 8, offsetof(Modu, oph), "ORBIT"},     {MO_LIQUID, 8, offsetof(Modu, vph), "LIQUID"},
             {MO_TIDE, 8, offsetof(Modu, tph), "TIDE"},       {MO_STRINGS, 8, offsetof(Modu, sscan), "STRINGS"},
+            {MO_SPECTRAL, 8, offsetof(Modu, xph), "SPECTRAL"},
         };
         enum { B = 256 };
         static float bl[2][B], br[2][B];
@@ -634,6 +635,123 @@ int main(int argc, char **argv)
         float r = rms(mo + 2 * (lat + 64), SR - lat - 64);
         CHECK(fabsf(r - rms(A, SR)) < 0.1f * rms(A, SR), "routed: NEXT into a module with its own input goes into the main mix (rms %.4f)", r);
         free(A), free(B), free(C), free(mo), free(dout);
+    }
+
+    /* SPECTRAL with everything off gives back what went in, 2048 samples late */
+    {
+        Spectra *sp = spectra_new();
+        SpectraSet off = {.bands = 1.f};
+        float *l = malloc(sizeof(float) * SR), *r = malloc(sizeof(float) * SR);
+        for (int i = 0; i < SR; i++) l[i] = in[2 * i], r[i] = in[2 * i + 1] * 0.5f + 0.1f * sinf(6.2831853f * 1000.f * i / SR);
+        float *l0 = malloc(sizeof(float) * SR), *r0 = malloc(sizeof(float) * SR);
+        memcpy(l0, l, sizeof(float) * SR), memcpy(r0, r, sizeof(float) * SR);
+        for (int i = 0; i < SR; i += 100) spectra_run(sp, &off, l + i, r + i, SR - i < 100 ? SR - i : 100);
+        float w = 0.f, big = 0.f;
+        double ml = 0, mr = 0; /* (the 0 Hz and top bands are left out: a slow offset goes) */
+        for (int i = 3 * SPECTRA_LATE; i < SR; i++) ml += l0[i - SPECTRA_LATE] - l[i], mr += r0[i - SPECTRA_LATE] - r[i];
+        ml /= SR - 3 * SPECTRA_LATE, mr /= SR - 3 * SPECTRA_LATE;
+        for (int i = 3 * SPECTRA_LATE; i < SR; i++) {
+            w = fmaxf(w, fmaxf(fabsf(l0[i - SPECTRA_LATE] - l[i] - (float)ml), fabsf(r0[i - SPECTRA_LATE] - r[i] - (float)mr)));
+            big = fmaxf(big, fabsf(l[i]));
+        }
+        CHECK(w < 0.02f * big, "SPECTRAL, all off: the sound itself, %d late (off by %.5f of %.3f)", SPECTRA_LATE, w, big);
+
+        /* BLUR: a tone that stops goes on, at its own pitch */
+        spectra_clear(sp);
+        SpectraSet blur = {.blur = 0.9f, .bands = 1.f};
+        const float hz = 440.f;
+        for (int i = 0; i < SR; i++) l[i] = r[i] = i < SR / 2 ? 0.3f * sinf(6.2831853f * hz * i / SR) : 0.f;
+        for (int i = 0; i < SR; i += 256) spectra_run(sp, &blur, l + i, r + i, SR - i < 256 ? SR - i : 256);
+        double c, s, e2 = 0, best = 0, at = 0;
+        for (int i = SR / 2; i < SR; i++) e2 += l[i] * l[i];
+        for (double f = 400; f <= 480; f += 0.5) {
+            c = s = 0;
+            for (int i = SR / 2; i < SR; i++) c += l[i] * cos(6.283185307 * f * i / SR), s += l[i] * sin(6.283185307 * f * i / SR);
+            if (c * c + s * s > best) best = c * c + s * s, at = f;
+        }
+        best *= 2.0 / (SR / 2) / (e2 + 1e-12);
+        CHECK(e2 / (SR / 2) > 1e-3 && fabs(at - hz) <= 0.5 && best > 0.5, "SPECTRAL BLUR holds a tone at its pitch (rms %.3f, strongest at %.1f Hz, %.0f%% of it there)",
+              sqrt(e2 / (SR / 2)), at, 100 * best);
+
+        /* THIN: a tone in noise, told apart */
+        float got[2];
+        for (int side = 0; side < 2; side++) {
+            spectra_clear(sp);
+            SpectraSet th = {.blur = 0.4f, .thin = side ? -1.f : 1.f, .bands = 1.f};
+            for (int i = 0; i < SR; i++) l[i] = r[i] = 0.05f * sinf(6.2831853f * hz * i / SR) + 0.05f * noise();
+            for (int i = 0; i < SR; i += 256) spectra_run(sp, &th, l + i, r + i, SR - i < 256 ? SR - i : 256);
+            c = s = e2 = 0;
+            for (int i = SR / 2; i < SR; i++) c += l[i] * cos(6.283185307 * hz * i / SR), s += l[i] * sin(6.283185307 * hz * i / SR), e2 += l[i] * l[i];
+            got[side] = (float)(2 * (c * c + s * s) / (SR / 2) / (e2 + 1e-12));
+        }
+        CHECK(got[0] > 0.9f && got[1] < 0.1f, "SPECTRAL THIN: TONES keeps the tone (%.0f%%), NOISE the rest (%.0f%%)", 100 * got[0], 100 * got[1]);
+
+        /* RIPPLE: half a cycle on, the bands that were cut are the loud ones */
+        float lev[2];
+        for (int k = 0; k < 2; k++) {
+            spectra_clear(sp);
+            SpectraSet rp = {.ripple = 1.f, .bands = 1.f, .phase = 0.5f * (float)k};
+            for (int i = 0; i < SR; i++) l[i] = r[i] = 0.2f * sinf(6.2831853f * 23.4375f * 32.f * powf(2.f, 0.25f) * i / SR);
+            for (int i = 0; i < SR; i += 256) spectra_run(sp, &rp, l + i, r + i, SR - i < 256 ? SR - i : 256);
+            for (int i = 0; i < SR; i++) out[2 * i] = l[i], out[2 * i + 1] = r[i];
+            lev[k] = rms(out + SR, SR / 2);
+        }
+        CHECK(lev[0] > 10.f * lev[1], "SPECTRAL RIPPLE cuts a band, and lets it through half a cycle on (%.4f, %.4f)", lev[1], lev[0]);
+        spectra_free(sp), free(l), free(r), free(l0), free(r0);
+    }
+
+    /* LOOP: at full it sings on for ever and stays within bounds, whatever the block; at 0 again it stops; with the effects
+     * off it goes nowhere. A DROP shuts the input and lets the tail ring */
+    {
+        float end[2][2];
+        for (int route = 0; route < NROUTE; route++) {
+            float *o[2] = {out, malloc(sizeof(float) * 2 * total)};
+            for (int k = 0; k < 2; k++) {
+                Patch p;
+                patch_factory(&p, 0);
+                p.route = route, p.loop = 1.f;
+                p.m[M_MOD].bypass = 1;
+                p.m[M_DELAY].bypass = 1;
+                int blk = k ? 96 : 256;
+                engine_reset(e);
+                int i = 0;
+                for (; i < 9 * SR; i += blk) engine_process(e, &p, in + 2 * i, o[k] + 2 * i, blk);
+                p.loop = 0.f;
+                for (; i + blk <= total; i += blk) engine_process(e, &p, in + 2 * i, o[k] + 2 * i, blk);
+                float pk = 0.f;
+                int fin = 1;
+                for (int j = 0; j < 2 * (total - blk); j++) pk = fmaxf(pk, fabsf(o[k][j])), fin &= isfinite(o[k][j]);
+                CHECK(fin && pk < 1.f, "%s, LOOP full: finite, peak %.2f", eng_route_name(route), pk);
+                end[route][k] = rms(o[k] + 2 * 8 * SR, SR);
+                float gone = rms(o[k] + 2 * (total - SR / 2 - blk), SR / 2);
+                CHECK(end[route][k] > 0.01f && gone < 0.5f * end[route][k], "%s, LOOP full: sings on (%.3f after 5 s of silence), and stops when it is off (%.4f)",
+                      eng_route_name(route), end[route][k], gone);
+            }
+            free(o[1]);
+        }
+        Patch p;
+        patch_default(&p);
+        for (int m = M_MOD; m < NMOD; m++) p.m[m].bypass = 1;
+        engine_reset(e);
+        engine_process(e, &p, in, out, SR);
+        float *o2 = malloc(sizeof(float) * 2 * SR);
+        p.loop = 1.f;
+        engine_reset(e);
+        engine_process(e, &p, in, o2, SR);
+        CHECK(!memcmp(out, o2, sizeof(float) * 2 * SR), "LOOP with the effects off changes nothing");
+        free(o2);
+
+        patch_factory(&p, 0);
+        p.dry = 1.f;
+        engine_reset(e);
+        engine_process(e, &p, in, out, SR);
+        p.cut = 1.f;
+        engine_process(e, &p, in + 2 * SR, out, SR);
+        for (int m = 0; m < NMOD; m++) p.m[m].bypass = 1;
+        float tail_ = rms(out + SR, SR / 2);
+        engine_reset(e);
+        engine_process(e, &p, in, out, SR);
+        CHECK(tail_ > 0.005f && rms(out, SR) < 1e-6f, "DROP: the tail rings on (%.4f), the input and DRY are shut (%.1e)", tail_, rms(out, SR));
     }
 
     printf("\n%d checks, %d failed. Engine cost: %.1f%% of one host core on average, worst %.1f%% (%s)\n", checks,

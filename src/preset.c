@@ -39,7 +39,7 @@ int preset_write(const char *path, const Preset *s)
     FILE *f = safe_open(&sf, path);
     if (!f) return -1;
     fprintf(f, "# TrimFX %s\nname=%s\n", TFX_VERSION, s->name);
-    fprintf(f, "in_db=%g\nout_db=%g\ndry=%g\nbpm=%g\norder=%d\nroute=%d\n", p->in_db, p->out_db, p->dry, p->bpm, p->order, p->route);
+    fprintf(f, "in_db=%g\nout_db=%g\ndry=%g\nloop=%g\nbpm=%g\norder=%d\nroute=%d\n", p->in_db, p->out_db, p->dry, p->loop, p->bpm, p->order, p->route);
     for (int m = 0; m < NMOD; m++) {
         fprintf(f, "m%d.algo=%d\nm%d.bypass=%d\nm%d.mix=%g\n", m, p->m[m].algo, m, p->m[m].bypass, m, p->m[m].mix);
         for (int a = 0; a < eng_info(m)->nalgo; a++)
@@ -86,6 +86,7 @@ int preset_read(const char *path, Preset *s)
         else if (!strcmp(k, "in_db")) p->in_db = num(v, -24.f, 24.f);
         else if (!strcmp(k, "out_db")) p->out_db = num(v, -24.f, 24.f);
         else if (!strcmp(k, "dry")) p->dry = num(v, 0.f, 1.f);
+        else if (!strcmp(k, "loop")) p->loop = num(v, 0.f, 1.f);
         else if (!strcmp(k, "bpm")) p->bpm = strtof(v, NULL);
         else if (!strcmp(k, "order")) p->order = wrap_to(atoi(v), NORDER);
         else if (!strcmp(k, "route")) p->route = atoi(v) == ROUTE_SEND ? ROUTE_SEND : ROUTE_SERIES;

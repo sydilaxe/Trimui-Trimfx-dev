@@ -122,11 +122,11 @@
 <rect x="582" y="146" width="78" height="34" rx="5" fill="#d9dadb"/>
 <text x="621" y="161" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">HOLD</text>
 <text x="621" y="174" fill="#333" font-size="10" text-anchor="middle">CC 47</text>
-<rect x="582" y="186" width="78" height="34" rx="5" fill="#77797c"/>
-<text x="621" y="201" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>
+<rect x="582" y="186" width="78" height="34" rx="5" fill="#ffcf8a"/>
+<text x="621" y="201" fill="#111" font-size="10" text-anchor="middle" font-weight="bold">DLY THROW</text>
 <text x="621" y="214" fill="#333" font-size="10" text-anchor="middle">CC 57</text>
-<rect x="582" y="226" width="78" height="34" rx="5" fill="#77797c"/>
-<text x="621" y="241" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>
+<rect x="582" y="226" width="78" height="34" rx="5" fill="#ffcf8a"/>
+<text x="621" y="241" fill="#111" font-size="10" text-anchor="middle" font-weight="bold">BUILD</text>
 <text x="621" y="254" fill="#333" font-size="10" text-anchor="middle">CC 67</text>
 <rect x="582" y="266" width="78" height="34" rx="5" fill="#77797c"/>
 <text x="621" y="281" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>
@@ -141,11 +141,11 @@
 <rect x="674" y="146" width="78" height="34" rx="5" fill="#d9dadb"/>
 <text x="713" y="161" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">LATCH</text>
 <text x="713" y="174" fill="#333" font-size="10" text-anchor="middle">CC 48</text>
-<rect x="674" y="186" width="78" height="34" rx="5" fill="#77797c"/>
-<text x="713" y="201" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>
+<rect x="674" y="186" width="78" height="34" rx="5" fill="#ffcf8a"/>
+<text x="713" y="201" fill="#111" font-size="10" text-anchor="middle" font-weight="bold">VERB THROW</text>
 <text x="713" y="214" fill="#333" font-size="10" text-anchor="middle">CC 58</text>
-<rect x="674" y="226" width="78" height="34" rx="5" fill="#77797c"/>
-<text x="713" y="241" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>
+<rect x="674" y="226" width="78" height="34" rx="5" fill="#ffcf8a"/>
+<text x="713" y="241" fill="#111" font-size="10" text-anchor="middle" font-weight="bold">DROP</text>
 <text x="713" y="254" fill="#333" font-size="10" text-anchor="middle">CC 68</text>
 <rect x="674" y="266" width="78" height="34" rx="5" fill="#77797c"/>
 <text x="713" y="281" fill="#111" font-size="11" text-anchor="middle" font-weight="bold">-</text>

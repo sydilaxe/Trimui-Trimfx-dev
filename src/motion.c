@@ -12,18 +12,20 @@ Target target_of(int i)
 {
     if (i <= 0) return (Target){-1, 0, 0.f};
     if (i == 1) return (Target){TGT_MORPH, 0, 0.f};
-    i -= 2;
+    if (i == 2) return (Target){TGT_LOOP, 0, 0.f};
+    i -= 3;
     return (Target){i / (1 + NPARAM), i % (1 + NPARAM) - 1, 0.f};
 }
 int index_of(Target t)
 {
     if (t.mod < 0) return 0;
-    if (t.mod >= TGT_MORPH) return 1;
-    return 2 + t.mod * (1 + NPARAM) + t.param + 1;
+    if (t.mod >= TGT_MORPH) return t.mod == TGT_LOOP ? 2 : 1;
+    return 3 + t.mod * (1 + NPARAM) + t.param + 1;
 }
-int target_ok(Target t) { return t.mod >= -1 && t.mod <= TGT_MORPH && t.param >= -1 && t.param < NPARAM; }
+int target_ok(Target t) { return t.mod >= -1 && t.mod <= TGT_LOOP && t.param >= -1 && t.param < NPARAM; }
 float *target_ptr(Patch *p, Target t)
 {
+    if (t.mod == TGT_LOOP) return &p->loop;
     if (t.mod < 0 || t.mod >= NMOD) return NULL;
     ModState *m = &p->m[t.mod];
     return t.param < 0 ? &m->mix : &m->p[m->algo][t.param];
@@ -124,6 +126,7 @@ static void morph(Patch *o, const Patch *b, float t)
     o->in_db = mixf(o->in_db, b->in_db, t);
     o->out_db = mixf(o->out_db, b->out_db, t);
     o->dry = mixf(o->dry, b->dry, t);
+    o->loop = mixf(o->loop, b->loop, t);
     if (half) o->order = b->order, o->route = b->route;
 }
 

@@ -22,7 +22,10 @@
  *               every ~2.6 semitones from 43 Hz to 14 kHz (the two boards'
  *               centre frequencies), odd bands left and even right, one Q for
  *               all, feedback round the bank held by a vactrol-like limiter,
- *               and a formant window scanning across the bands */
+ *               and a formant window scanning across the bands
+ *   SPECTRAL    the sound taken apart into 1024 bands (spectra.h): smeared in
+ *               time, swept by ripples that rise or fall for ever, thinned to
+ *               its tones or to its noise */
 #include <stdio.h>
 
 #include "modules.h"
@@ -35,22 +38,27 @@ int modu_init(Modu *m)
         if (dly_init(&m->sdl[c], TFX_SR * 3 / 2 + 64) || dly_init(&m->edl[c], TFX_SR / 10) ||
             dly_init(&m->odl[c], TFX_SR / 50))
             return -1;
-    return 0;
+    m->sp = spectra_new();
+    return m->sp ? 0 : -1;
 }
 
 void modu_free(Modu *m)
 {
     for (int c = 0; c < 2; c++) dly_free(&m->sdl[c]), dly_free(&m->edl[c]), dly_free(&m->odl[c]);
+    spectra_free(m->sp);
+    m->sp = NULL;
 }
 
 void modu_reset(Modu *m, int algo)
 {
-    (void)algo;
+    Spectra *sp = m->sp;
     Dly keep_s[2], keep_e[2], keep_o[2];
     memcpy(keep_s, m->sdl, sizeof keep_s); memcpy(keep_e, m->edl, sizeof keep_e); memcpy(keep_o, m->odl, sizeof keep_o);
     uint32_t seed = m->rng.s;
     memset(m, 0, sizeof *m);
     memcpy(m->sdl, keep_s, sizeof keep_s); memcpy(m->edl, keep_e, sizeof keep_e); memcpy(m->odl, keep_o, sizeof keep_o);
+    m->sp = sp;
+    if (algo == MO_SPECTRAL) spectra_clear(sp);
     for (int c = 0; c < 2; c++) dly_clear(&m->sdl[c]), dly_clear(&m->edl[c]), dly_clear(&m->odl[c]);
     m->rng.s = seed ? seed : 0x1234567u;
     for (int i = 0; i < DRIFT_VOICES; i++) m->eph[i] = (float)i / DRIFT_VOICES;
@@ -519,6 +527,21 @@ static void strings(Modu *m, const float *p, const float *raw, const Patch *pt, 
     }
 }
 
+/* ---------------------------------------------------------------- SPECTRAL */
+static void spectral(Modu *m, const float *p, const float *raw, const Patch *pt, float *l, float *r, int n)
+{
+    float rate = bipolar_rate(p[2], 0.02f, 4.f);
+    if (pstep(raw[8], NSYNC)) rate = (rate < 0.f ? -1.f : 1.f) * sync_hz(raw[8], pt->bpm, 0.f);
+    float at = sync_phase(raw[8], pt); /* a followed clock: on its beat */
+    if (at >= 0.f) m->xph = rate < 0.f && at > 0.f ? 1.f - at : at;
+    m->xph += rate * (float)n / TFX_SR;
+    m->xph -= floorf(m->xph);
+    float thin = p[3] * 2.f - 1.f;
+    SpectraSet s = {.blur = p[0], .ripple = p[1], .thin = fabsf(thin) < 0.04f ? 0.f : thin, .bands = expmap(p[4], 0.25f, 4.f),
+                    .sharp = p[5], .stereo = p[6], .scatter = p[7], .phase = m->xph};
+    spectra_run(m->sp, &s, l, r, n);
+}
+
 void modu_process(Modu *m, int algo, const float *p, const float *raw, const Patch *pt, float *l, float *r, int n)
 {
     switch (algo) {
@@ -530,6 +553,7 @@ void modu_process(Modu *m, int algo, const float *p, const float *raw, const Pat
     case MO_ORBIT: orbit(m, p, raw, pt, l, r, n); break;
     case MO_LIQUID: liquid(m, p, raw, pt, l, r, n); break;
     case MO_TIDE: tide(m, p, raw, pt, l, r, n); break;
+    case MO_SPECTRAL: spectral(m, p, raw, pt, l, r, n); break;
     default: strings(m, p, raw, pt, l, r, n); break;
     }
 }
@@ -635,6 +659,12 @@ static void fmt(int algo, int p, float v, const Patch *pt, char *o, int n)
         if (p == 4) { snprintf(o, n, "%.2f Hz", expmap(v, 0.02f, 3.f)); return; }
         if (p == 6) { snprintf(o, n, "x%.2f", expmap(v, 0.5f, 2.f)); return; }
         break;
+    case MO_SPECTRAL:
+        if (p == 0) { if (v <= 0.005f) snprintf(o, n, "OFF"); else snprintf(o, n, "%.2f s", expmap(v, 0.02f, 5.f)); return; }
+        if (p == 2) { float h = bipolar_rate(v, 0.02f, 4.f); snprintf(o, n, h == 0.f ? "STILL" : "%s %.2f Hz", h > 0 ? "UP" : "DOWN", fabsf(h)); return; }
+        if (p == 3) { snprintf(o, n, fabsf(s) < 0.04f ? "ALL" : s < 0 ? "NOISE %.0f %%" : "TONES %.0f %%", fabsf(s) * 100.f); return; }
+        if (p == 4) { snprintf(o, n, "%.1f / oct", expmap(v, 0.25f, 4.f)); return; }
+        break;
     case MO_TIDE:
         if (p == 0) { snprintf(o, n, "%.2f Hz", expmap(v, 0.1f, 12.f)); return; }
         if (p == 2 || p == 7) { snprintf(o, n, "%+.0f %%", s * 100.f); return; }
@@ -647,7 +677,7 @@ static void fmt(int algo, int p, float v, const Patch *pt, char *o, int n)
 const ModInfo modu_info = {
     "MOD",
     MO_N,
-    {"TRIPLE", "BARBERPOLE", "SPIRAL", "CHOIR", "DRIFT", "ORBIT", "LIQUID", "TIDE", "STRINGS"},
+    {"TRIPLE", "BARBERPOLE", "SPIRAL", "CHOIR", "DRIFT", "ORBIT", "LIQUID", "TIDE", "STRINGS", "SPECTRAL"},
     {"three resonant filters, LFO-swept and panned (PS-3100)",
      "endless phaser: notches rise or fall forever",
      "frequency shifter in a feedback loop: spiralling repeats",
@@ -656,7 +686,8 @@ const ModInfo modu_info = {
      "the sound circles you: Doppler, distance, a satellite",
      "photocell vibe: an uneven lamp, chorus or vibrato",
      "harmonic tremolo that speeds up as you play harder",
-     "Haible String Filter: 40 bands, odd L / even R, fed back"},
+     "Haible String Filter: 40 bands, odd L / even R, fed back",
+     "1024 bands: smeared, rippled, thinned to tones or noise"},
     {
         {"FREQ 1", "FREQ 2", "FREQ 3", "RESO", "LFO RATE", "LFO DEPTH", "PAN LINK", "LFO SHAPE", "PHASE", "SYNC", "ENV>FREQ", "CARDS", "DIODES", "WIDTH", "RESPONSE"},
         {"SPEED", "RESO", "DEPTH", "STEREO", "STAGES", "CENTRE", "DRIFT", "NOTCH", "SYNC", "DRIFT RATE", "FB TONE"},
@@ -667,6 +698,7 @@ const ModInfo modu_info = {
         {"SPEED", "INTENSITY", "THROB", "VIBRATO", "CENTRE", "FEEDBACK", "STEREO", "WARMTH", "SYNC", "CELLS", "LAMP SPEED"},
         {"RATE", "DEPTH", "ENV>RATE", "HARMONIC", "CROSSOVER", "SHAPE", "PAN", "ENV>DEPTH", "SYNC", "ENV SPEED", "SLOPE"},
         {"Q", "FEEDBACK", "SPECTRUM", "SCAN", "SCAN RATE", "STEREO", "WARP", "VACTROL", "SCAN SYNC", "SPLIT", "SCAN WIDTH", "VAC ATTACK"},
+        {"BLUR", "RIPPLE", "SPEED", "THIN", "BANDS", "SHARP", "STEREO", "SCATTER", "SYNC"},
     },
     {
         {0.25f, 0.5f, 0.72f, 0.55f, 0.3f, 0.35f, 0.8f, 0.f, 0.6666667f, 0.f, 0.5f, 0.5f, 0.5f, 1.f, 0.f},
@@ -678,6 +710,7 @@ const ModInfo modu_info = {
         {0.35f, 0.6f, 0.5f, 0.f, 0.5f, 0.2f, 0.3f, 0.3f, 0.f, 0.5f, 0.5f},
         {0.4f, 0.6f, 0.75f, 1.f, 0.4f, 0.2f, 0.6f, 0.5f, 0.f, 0.5f, 0.75f},
         {0.55f, 0.35f, 0.5f, 0.3f, 0.25f, 0.85f, 0.5f, 0.5f, 0.f, 0.f, 0.5113916f, 0.5f},
+        {0.55f, 0.6f, 0.62f, 0.5f, 0.45f, 0.3f, 0.5f, 0.f, 0.f},
     },
     1.f, /* LEVEL: unity */
     fmt,
