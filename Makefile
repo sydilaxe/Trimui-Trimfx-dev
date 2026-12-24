@@ -24,8 +24,8 @@ DSP      := src/engine.c src/tone.c src/modu.c src/delay.c src/verb.c src/bloom.
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
             lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c lib/brickio/padnav.c \
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
-            lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c
-SRC      := src/main.c $(DSP) src/preset.c src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
+            lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c
+SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
 CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
@@ -134,6 +134,7 @@ build/$(NAME)-mustardos.muxapp: build/trimui/$(APP) build/trimui/probe-iso $(she
 	cp -r Apps/$(NAME)/. build/mux/$(NAME)/
 	cp -r mustardos/. build/mux/$(NAME)/
 	rm -f build/mux/$(NAME)/state.txt build/mux/$(NAME)/log.txt build/mux/$(NAME)/midimap.txt build/mux/$(NAME)/audio.txt build/mux/$(NAME)/routing.txt build/mux/$(NAME)/midiclock.txt build/mux/$(NAME)/ringleds_saved.txt build/mux/$(NAME)/presets/slot*.txt
+	rm -rf build/mux/$(NAME)/rec
 	cp build/trimui/$(APP) build/mux/$(NAME)/$(APP)
 	cp build/trimui/probe-iso build/mux/$(NAME)/probe-iso
 	cp lib/brickio/kmod/snd-usb-audio-bk.ko lib/brickio/kmod/usb_f_uac2_bk.ko lib/brickio/kmod/usb_f_midi_bk.ko lib/brickio/kmod/bk-usb-audio.sh build/mux/$(NAME)/ # brickio's newer USB audio driver (<APP>_DRIVER=bk in launch.sh loads it), and its script

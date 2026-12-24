@@ -466,7 +466,7 @@ static int keep_users(const char *rel)
     /* the whole state, the MIDI map, the log, the audio choices, the routing, the clock's mode, the LEDs' saved
      * settings, the preset slots */
     return !strcmp(rel, "state.txt") || !strcmp(rel, "midimap.txt") || !strcmp(rel, "log.txt") || !strcmp(rel, "audio.txt") ||
-           !strcmp(rel, "routing.txt") || !strcmp(rel, "midiclock.txt") || !strcmp(rel, "ringleds_saved.txt") || !strncmp(rel, "presets/slot", 12);
+           !strcmp(rel, "routing.txt") || !strcmp(rel, "midiclock.txt") || !strcmp(rel, "ringleds_saved.txt") || !strncmp(rel, "presets/slot", 12) || !strncmp(rel, "rec/", 4);
 }
 
 /* a path inside the app folder: relative, no "..", no empty parts, at most three deep */
