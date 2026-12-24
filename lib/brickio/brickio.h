@@ -2,7 +2,7 @@
 /* brickio: USB audio, MIDI and sync for the sydilaxe TrimUI apps. One include for all of it; or take the
  * modules one at a time (each .c needs only its own .h, but for usbaudio.c: aring, duplex, tune, kdrv, SDL2). */
 #pragma once
-#define BRICKIO_VERSION "0.9.2"
+#define BRICKIO_VERSION "0.9.4"
 #define BRICKIO_VERSION_NUM 902 /* major * 10000 + minor * 100 + patch */
 
 #include "aclock.h"   /* the audio clock: where the music is at the speaker, at any moment */

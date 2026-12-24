@@ -111,6 +111,10 @@ static Uint32 dx_held_at; /* when to log what DUPLEX really holds (0: done) */
 /* the system around the audio (rtsys.h), each off by a setting: <app>_MLOCK=0 (2: new mappings too),
  * <app>_NOIDLE=0, <app>_USBPM=0, <app>_IRQ=0; and the direct path's <app>_RESAMPLE=0, <app>_NATIVE=1 */
 static int mlock_mode = 1, noidle_on = 1, usbpm_on = 1, irq_on = 1, resample_on = 1, native_want;
+static int late_on;     /* <app>_LATELOG=1: late.txt beside audio.txt, where each late moment came from (dxlog.h) */
+static int ride_on = 1; /* <app>_RIDE=0: an output that runs dry stops and restarts, as before 0.9.3 */
+static unsigned dx_seen_rides, dx_seen_added;
+static Uint32 dx_added_at;
 static int noidle_fd = -1;
 static RtsIrq irq_saved;
 static int tuned_card = -1;
@@ -798,7 +802,9 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
         }
         bt_update(&btime, woke, frames, RATE);
         memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)och);
+        dx_mark("input");
         cfg.process_mc(cap, ich, mc_out, och, frames, on, cfg.ud);
+        dx_mark("app's end");
         lt_mc(cap, ich, mc_out, och, frames);
         brick_out(mc_out, och, frames); /* (first: out_mc may close mc_out up) */
         out_mc(mc_out, och, play, hch, frames, woke);
@@ -817,7 +823,9 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
     int on = ui_in(in, frames, woke, ch > 0), two = 2; /* (SAMPLE: the iPad's, in place of the interface's) */
     on = brick_in(in, &two, frames, on);
     bt_update(&btime, woke, frames, RATE);
+    dx_mark("input");
     cfg.process(in, out, frames, on, cfg.ud);
+    dx_mark("app's end");
     lt_step(in, out, frames);
     int och = atomic_load_explicit(&out_ch, memory_order_relaxed);
     memset(play, 0, sizeof(float) * (size_t)frames * (size_t)och);
@@ -1301,7 +1309,13 @@ static int start_duplex(const char *o, const char *i)
     if (chi > 0 && *keep_i && strcmp(keep_i, keep_o)) pw_free(keep_i);
     DxConfig c = {.card = id, .ch_in = chi, .ch_out = cho, .frames = buffer, .periods = per, .rate = rate_hz,
                   .on_thread = dx_thread, .period = dx_period, .ud = NULL, .log = lg, .resample = resample_on, .native = native_want,
-                  .dev_out = pcm_o, .dev_in = pcm_i};
+                  .dev_out = pcm_o, .dev_in = pcm_i, .stop_dry = !ride_on};
+    char late[256];
+    if (late_on) {
+        const char *set = cfg.settings ? cfg.settings : "", *sl = strrchr(set, '/');
+        snprintf(late, sizeof late, "%.*slate.txt", sl ? (int)(sl + 1 - set) : 0, set);
+        c.late_log = late;
+    }
     if (dx_start(&c, err, sizeof err) < 0) {
         lg("AUDIO", "DUPLEX not possible on %s (%s): two streams instead", id, err);
         snprintf(duplex_failed, sizeof duplex_failed, "%s", id);
@@ -1314,7 +1328,9 @@ static int start_duplex(const char *o, const char *i)
     int fr = dx_frames();
     atomic_store(&in_block, fr);
     atomic_store_explicit(&have_in, chi > 0, memory_order_release);
-    dx_seen_xruns = 0;
+    dx_seen_xruns = 0, dx_seen_rides = 0, dx_seen_added = 0, dx_added_at = SDL_GetTicks();
+    if (ride_on && !dx_rides_out())
+        lg("AUDIO", "DUPLEX: a late moment restarts both streams (the newer driver loaded is older than brickio 0.9.3, or ALSA converts the rate)");
     dx_periods_now = per, dx_win_x = 0, dx_win_armed = 0, dx_win_at = SDL_GetTicks() + 3000;
     dx_held_at = SDL_GetTicks() + 3000;
     if (!dx_held_at) dx_held_at = 1;
@@ -1600,6 +1616,10 @@ void ua_start(const UaConfig *c)
         e = app_env(cfg.app, onoff[k].name);
         *onoff[k].flag = !(e && *e == '0');
     }
+    e = app_env(cfg.app, "RIDE");
+    ride_on = !(e && *e == '0');
+    e = app_env(cfg.app, "LATELOG");
+    late_on = e && *e == '1';
     e = app_env(cfg.app, "NATIVE");
     native_want = !(e && *e == '0'); /* on: no plug layer; plughw whenever the interface won't */
     if (*mem_note) lg("AUDIO", "%s (%s_MLOCK=0 turns this off)", mem_note, cfg.app);
@@ -1683,6 +1703,19 @@ int ua_tick(void)
     if (duplex_on) {
         unsigned x = dx_xruns();
         if (x != dx_seen_xruns) atomic_fetch_add(&dropouts, x - dx_seen_xruns), dx_seen_xruns = x;
+        unsigned worst, r = dx_rides(&worst);
+        if (r != dx_seen_rides) {
+            dx_seen_rides = r;
+            lg("AUDIO", "DUPLEX: the output ran dry, silence until it was full again, no restart (%u since opening, the worst %.1f ms behind)", r,
+               worst * 1000.0 / RATE);
+        }
+        if ((Sint32)(now - dx_added_at) >= 10000) {
+            const unsigned a = dx_added();
+            if (a != dx_seen_added)
+                lg("AUDIO", "DUPLEX: the interface took %u frames more than it sent in the last %.0f s: as many put in, so the output doesn't run dry (%u since opening)",
+                   a - dx_seen_added, (now - dx_added_at) / 1000.0, a);
+            dx_seen_added = a, dx_added_at = now;
+        }
         if (!dx_alive()) {
             char id[48];
             card_id(out_name, id, sizeof id);
