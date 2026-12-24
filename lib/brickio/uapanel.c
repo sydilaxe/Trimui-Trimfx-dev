@@ -45,7 +45,7 @@ void uap_menu_combo(void)
 int uap_menu_held(void) { return menu_down; }
 
 /* ---------------------------------------------------------------- the rows */
-enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_MIDI, R_IPAD, R_APP };
+enum { R_OUT, R_IN, R_OUTPAIR, R_INPAIR, R_CLOCK, R_BUFFER, R_LATENCY, R_MODE, R_DRIVER, R_WIFI, R_MIDI, R_IPAD, R_BRICK, R_APP };
 #define MAXROWS 40
 static const UapRow *app_rows;
 static int napp;
@@ -71,7 +71,7 @@ static int rows_now(int *ids, const UaStatus *st)
     int n = 0, in = !ua_no_input();
     ids[n++] = R_OUT;
     if (in) ids[n++] = R_IN;
-    if (s.out_ch > 2) ids[n++] = R_OUTPAIR;
+    if ((s.out_dev_ch ? s.out_dev_ch : s.out_ch) > 2) ids[n++] = R_OUTPAIR;
     if (in && s.in_ch > 2) ids[n++] = R_INPAIR;
     if (ua_clock(NULL, 0, NULL) > 1) ids[n++] = R_CLOCK;
     ids[n++] = R_BUFFER;
@@ -81,6 +81,7 @@ static int rows_now(int *ids, const UaStatus *st)
     if (ua_wifi_state() >= 0) ids[n++] = R_WIFI;
     if (ua_usb_midi() >= 0) ids[n++] = R_MIDI;
     if (ua_ipad() >= 0) ids[n++] = R_IPAD;
+    if (ua_brick() >= 0) ids[n++] = R_BRICK;
     int hide = 0; /* under a folded fold row */
     for (int i = 0; i < napp && n < MAXROWS; i++) {
         unsigned f = app_rows[i].flags;
@@ -122,7 +123,7 @@ void uap_preset_adjust(int dir, void *presets)
 static const char *label(int id)
 {
     static const char *const l[] = {"OUTPUT", "INPUT", "OUT CH", "IN CH", "CLOCK", "BUFFER", "LATENCY", /* as HI5's */
-                                    "AUDIO MODE", "DRIVER", "WI-FI", "USB MIDI", "IPAD USB"};
+                                    "AUDIO MODE", "DRIVER", "WI-FI", "USB MIDI", "IPAD USB", "BRICK AUDIO"};
     return id >= R_APP ? app_rows[id - R_APP].label : l[id];
 }
 
@@ -140,7 +141,7 @@ static void value(int id, const UaStatus *st, char *v, int n)
     }
     case R_OUTPAIR:
     case R_INPAIR: {
-        int ch = id == R_INPAIR ? s.in_ch : s.out_ch, pr = id == R_INPAIR ? s.in_pair : s.out_pair;
+        int ch = id == R_INPAIR ? s.in_ch : s.out_dev_ch ? s.out_dev_ch : s.out_ch, pr = id == R_INPAIR ? s.in_pair : s.out_pair;
         snprintf(v, (size_t)n, "%d-%d of %d", pr * 2 + 1, pr * 2 + 2, ch);
         break;
     }
@@ -183,7 +184,21 @@ static void value(int id, const UaStatus *st, char *v, int n)
         int m = ua_ipad(), port = ua_ipad_port();
         /* RECORD: the iPad records the app's output; SAMPLE: the app's input is the iPad (uaipad.h) */
         const char *st = !m ? "" : port == 2 ? "  iPad connected" : "  plug in the iPad";
-        snprintf(v, (size_t)n, "%s%s", m == 1 ? "RECORD" : m == 2 ? "SAMPLE" : "OFF", st);
+        int ch = ua_ipad_channels();
+        if (m && ch > 2) snprintf(v, (size_t)n, "%s %d CH%s", m == 1 ? "RECORD" : "SAMPLE", ch, st);
+        else snprintf(v, (size_t)n, "%s%s", m == 1 ? "RECORD" : m == 2 ? "SAMPLE" : "OFF", st);
+        break;
+    }
+    case R_BRICK: {
+        char nm[32];
+        int m = ua_brick(), r, k = ua_brick_peers(nm, sizeof nm, &r);
+        /* SEND: the app's output to the Bricks listening; LISTEN: the app's input is the sending Brick */
+        const char *md = m == 1 ? "SEND" : m == 2 ? "LISTEN" : "OFF";
+        if (!m) snprintf(v, (size_t)n, "OFF");
+        else if (!k) snprintf(v, (size_t)n, "%s  link a Brick", md);
+        else if (r) snprintf(v, (size_t)n, "%s  %s is at %d Hz: set both alike", md, nm, r);
+        else if (k > 1) snprintf(v, (size_t)n, "%s  %s and %d more", md, nm, k - 1);
+        else snprintf(v, (size_t)n, "%s  %s", md, nm);
         break;
     }
     default:
@@ -211,6 +226,7 @@ static void adjust(int id, int dir)
     case R_WIFI: ua_wifi(dir > 0); break;
     case R_MIDI: ua_set_usb_midi(dir > 0); break;
     case R_IPAD: ua_cycle_ipad(dir); break;
+    case R_BRICK: ua_cycle_brick(dir); break;
     default:
         if (id >= R_APP && app_rows[id - R_APP].adjust) app_rows[id - R_APP].adjust(dir, app_rows[id - R_APP].ud);
     }

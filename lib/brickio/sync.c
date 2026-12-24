@@ -70,6 +70,9 @@ static uint64_t last_send_us, last_iface_us;
 static void wr32(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
 static uint32_t rd32(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
 
+static void lk(void) { if (clk->lock) clk->lock(); }
+static void ul(void) { if (clk->unlock) clk->unlock(); }
+
 static int mode_rank(int mode) { return mode == SYNC_LEAD ? 0 : mode == SYNC_AUTO ? 1 : 3; }
 
 static void reset_errors(void) { n_errs = err_head = 0; }
@@ -138,7 +141,9 @@ int sync_make_packet(uint8_t *b, uint64_t now_us)
     b[6] = (uint8_t)clk->mode();
     wr32(b + 8, status.id);
     float bpm = clk->bpm();
+    lk();
     double pos = heard_position(now_us) + (clk->playing() ? SYNC_WIRE_LEAD_US * bpm / 15e6 : 0.0);
+    ul();
     memcpy(b + 12, &bpm, 4);
     memcpy(b + 16, &pos, 8);
     memcpy(b + 24, &now_us, 8);
@@ -196,6 +201,7 @@ static void follow(const Peer *p, uint64_t now_us)
     double sent = p->pos + trip_us(p, now_us) * spu, lead = sent - SYNC_WIRE_LEAD_US * spu;
     double quick = quick_trip_us(p, now_us);
     status.delay_ms = quick < 0.0 ? -1.0f : (float)(quick / 1000.0);
+    lk();
     if (fabsf(p->bpm - clk->bpm()) > 0.01f && p->bpm >= 40.0f && p->bpm <= 250.0f) clk->set_bpm(p->bpm);
     if (p->playing != clk->playing()) {
         clk->set_playing(p->playing);
@@ -219,6 +225,7 @@ static void follow(const Peer *p, uint64_t now_us)
         status.offset_ms = (float)(med * 15000.0 / clk->bpm()); /* one 16th = 15000 / bpm ms */
     }
     clk->set_rate(rate);
+    ul();
 }
 
 void sync_handle_packet(const uint8_t *b, int n, uint64_t now_us)
@@ -263,8 +270,10 @@ void sync_elect(uint64_t now_us)
     int leading = on && best_id == status.id;
     int following = on && best_id != status.id;
     if (!following && status.following) { /* lost the leader: run free again */
+        lk();
         clk->set_rate(1.0);
-        if (!clk->playing()) clk->set_playing(1);
+        if (!clk->stay_stopped && !clk->playing()) clk->set_playing(1);
+        ul();
         reset_errors();
         status.offset_ms = 0;
         status.delay_ms = -1.0f;

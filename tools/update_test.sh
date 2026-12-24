@@ -2,7 +2,7 @@
 # The self-update end to end, without the internet (make update-test; CI runs it). As in
 # Conduit, Columbia Street, RadioScan and Jaffedrone.
 #
-# tools/fake_github.py serves a v9.9.9 release the way GitHub does: the API's JSON, a
+# lib/brickio/tools/fake_github.py serves a v9.9.9 release the way GitHub does: the API's JSON, a
 # ~1000-character signed redirect, then the MustardOS package (.muxapp, a zip).
 # build/trimfx_update installs it over an older app folder, as the app does when you press
 # A. First, the same release with a damaged zip must fail and leave the folder as it was.
@@ -57,9 +57,9 @@ z = zipfile.ZipFile(sys.argv[1]); i = z.getinfo("TrimFX/trimfx")
 print(i.header_offset + 30 + len(i.filename) + len(i.extra) + i.compress_size // 2)' $T/bad/$Z)
 printf 'XXXXXXXX' | dd of=$T/bad/$Z bs=1 seek="$off" conv=notrunc 2>/dev/null
 
-python3 tools/fake_github.py $T/rel --port $PORT --tag v9.9.9 --asset $Z &
+python3 lib/brickio/tools/fake_github.py $T/rel --port $PORT --tag v9.9.9 --asset $Z &
 good=$!
-python3 tools/fake_github.py $T/bad --port $((PORT + 1)) --tag v9.9.9 --asset $Z &
+python3 lib/brickio/tools/fake_github.py $T/bad --port $((PORT + 1)) --tag v9.9.9 --asset $Z &
 bad=$!
 trap 'kill $good $bad 2>/dev/null || true' EXIT
 for i in $(seq 1 50); do

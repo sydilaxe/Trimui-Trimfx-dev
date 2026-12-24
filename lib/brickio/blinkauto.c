@@ -141,6 +141,19 @@ int bla_sessions(void)
     return n;
 }
 
+int bla_rate(int port)
+{
+    int r = 0;
+    atomic_fetch_add(&in_use, 1);
+    for (int i = 0; i < BLA_MAX && !r; i++) {
+        BlSession *s = atomic_load(&slot[i]);
+        BlStats st;
+        if (s && bl_peer(s, NULL)) bl_stats(s, port, &st), r = st.rate;
+    }
+    atomic_fetch_sub(&in_use, 1);
+    return r;
+}
+
 int bla_peers(BlinkHello *first)
 {
     int n = 0;

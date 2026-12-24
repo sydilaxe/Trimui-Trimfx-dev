@@ -31,6 +31,7 @@
 #include "midi.h"
 #include "uaipad.h"
 #include "link.h"
+#include "blinkauto.h"
 #include "plat.h"
 #include "safefile.h"
 
@@ -40,6 +41,17 @@ __attribute__((weak)) void midi_ignore(const char *key, int on);
 __attribute__((weak)) int link_follow_state(void);
 __attribute__((weak)) void link_follow_stop(void);
 __attribute__((weak)) int link_follow_resume(void);
+__attribute__((weak)) int link_follow_start(const char *app, void (*on_bytes)(const uint8_t *b, int n, uint64_t t_us, void *ud), void *ud,
+                                            void (*notice)(const char *msg));
+__attribute__((weak)) void link_follow_data(int on);
+/* another Brick's sound (blinkauto.c); an app without it has no BRICK AUDIO row */
+__attribute__((weak)) int bla_lead_start(const BlConfig *c, const char *sysfs);
+__attribute__((weak)) int bla_follow_start(const BlConfig *c);
+__attribute__((weak)) void bla_stop(void);
+__attribute__((weak)) void bla_send(int port, const float *stereo, int frames, double heard);
+__attribute__((weak)) int bla_pull(int port, float *dst, int frames, double *heard);
+__attribute__((weak)) int bla_peers(BlinkHello *first);
+__attribute__((weak)) int bla_rate(int port);
 
 static int rate_hz = 48000; /* UaConfig.rate, or the interface's own (rate_device) */
 static int rate_device;     /* UA_RATE_DEVICE: chosen for each interface as it opens */
@@ -610,12 +622,15 @@ static void lt_mc(const float *in, int ich, float *out, int och, int frames)
 
 /* ---------------------------------------------------------------- the iPad (uaipad.h)
  * RECORD: the app's output (its chosen pair of every channel), copied to the iPad before the speaker guard, so
- * a Brick with no interface (the internal speaker kept quiet) still records into the iPad.
- * SAMPLE: the iPad's stereo in place of the input's chosen pair (no input: two channels of it) */
-static int ipad_mode, ipad_took_link, ipad_avail = -1; /* (the pop-up's IPAD USB row: ua_set_ipad) */
+ * a Brick with no interface (the internal speaker kept quiet) still records into the iPad. With 4 or 8 channels the
+ * app makes at least that many, whatever the interface has: the iPad takes them from 1, the interface its own
+ * SAMPLE: the iPad's stereo in place of the input's chosen pair (no input: two channels of it); its 4 or 8 channels
+ * in place of the input's from 1 on. The interface's other channels stay the app's, the iPad playing or not */
+static int ipad_mode, ipad_ch = 2, ipad_took_link, ipad_avail = -1; /* (the pop-up's IPAD USB row: ua_set_ipad) */
 static void ipad_out_mc(const float *dev, int ch, int frames, uint64_t t)
 {
     if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) != UI_RECORD || ch <= 0) return;
+    if (ar_channels(&ui_ring) > 2) { ui_out_ch(dev, ch, frames, t); return; }
     static float st[MAXFR * 2];
     int a = atomic_load_explicit(&out_pair, memory_order_relaxed) * 2;
     if (a + 1 >= ch) a = 0;
@@ -623,11 +638,38 @@ static void ipad_out_mc(const float *dev, int ch, int frames, uint64_t t)
         st[2 * i] = dev[i * ch + a], st[2 * i + 1] = ch > 1 ? dev[i * ch + a + 1] : dev[i * ch + a];
     ui_out(st, frames, t);
 }
+/* the channels the app makes, of the interface's ch: the iPad's 4 or 8, if those are more (the audio thread) */
+static int ipad_och(int ch)
+{
+    if (atomic_load_explicit(&ui_mode_now, memory_order_acquire) != UI_RECORD) return ch;
+    int n = ar_channels(&ui_ring);
+    return n > 2 && n > ch ? n : ch;
+}
+/* the app's och channels (src, used up): a copy to the iPad, the interface's first ch of them to it */
+static void out_mc(float *src, int och, float *dst, int ch, int frames, uint64_t t)
+{
+    ipad_out_mc(src, och, frames, t);
+    if (och > ch)
+        for (int i = 0; i < frames; i++) {
+            if (ch == 1) src[i] = 0.5f * (src[i * och] + src[i * och + 1]); /* (a mono output: both sides) */
+            else memmove(src + i * ch, src + i * och, sizeof(float) * (size_t)ch);
+        }
+    emit_mc(src, dst, (size_t)frames * (size_t)ch);
+}
 static int ipad_in_mc(float *in, int *ich, int frames, uint64_t t, int on)
 {
     if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) != UI_SAMPLE) return on;
-    static float st[MAXFR * 2];
-    int got = ui_in(st, frames, t, on), c = *ich;
+    static float st[MAXFR * AR_MAXCH];
+    int got = ui_in(st, frames, t, on), c = *ich, n = ar_channels(&ui_ring);
+    if (n > 2) {
+        if (c <= n) {
+            memcpy(in, st, sizeof(float) * (size_t)n * (size_t)frames);
+            *ich = n;
+            return got;
+        }
+        for (int i = 0; i < frames; i++) memcpy(in + i * c, st + i * n, sizeof(float) * (size_t)n);
+        return got || on;
+    }
     if (c < 2) { /* no input (or mono): the iPad's two channels are the input */
         memcpy(in, st, sizeof(float) * 2 * (size_t)frames);
         *ich = 2;
@@ -636,7 +678,48 @@ static int ipad_in_mc(float *in, int *ich, int frames, uint64_t t, int on)
     int a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2;
     if (a + 1 >= c) a = 0;
     for (int i = 0; i < frames; i++) in[i * c + a] = st[2 * i], in[i * c + a + 1] = st[2 * i + 1];
-    return got;
+    return got || (on && c > 2);
+}
+/* the input channels the app gets, of the interface's ch: the iPad's 4 or 8, if those are more */
+static int in_ch_now(int ch)
+{
+    return ipad_mode == UI_SAMPLE && ui_ch > ch && ui_ch > 2 ? ui_ch : ch;
+}
+static int out_ch_now(int ch) { return ipad_mode == UI_RECORD && ui_ch > ch && ui_ch > 2 ? ui_ch : ch; }
+static void in_pair_fit(int ch) { atomic_store(&in_pair, in_pair_want * 2 + 1 < in_ch_now(ch) ? in_pair_want : 0); }
+
+/* ---------------------------------------------------------------- another Brick (ua_set_brick)
+ * As the iPad, a tap and never the device: SEND copies the app's output to the Bricks that listen, LISTEN puts the
+ * sending Brick's stereo in place of the input's chosen pair. It takes over only what it replaces: a multichannel
+ * interface's other channels stay the app's */
+enum { BR_OFF, BR_SEND, BR_LISTEN };
+static int brick_mode, brick_own_link;  /* (the pop-up's row; the link set up for it, the app having none up) */
+static atomic_int brick_now, brick_mute; /* the audio thread's: the mode; another rate coming in, not to be played */
+static void brick_out(const float *dev, int ch, int frames)
+{
+    if (atomic_load_explicit(&brick_now, memory_order_acquire) != BR_SEND || ch <= 0) return;
+    static float st[MAXFR * 2];
+    int a = ch > 2 ? atomic_load_explicit(&out_pair, memory_order_relaxed) * 2 : 0;
+    if (a + 1 >= ch) a = 0;
+    for (int i = 0; i < frames; i++) st[2 * i] = dev[i * ch + a], st[2 * i + 1] = ch > 1 ? dev[i * ch + a + 1] : dev[i * ch + a];
+    bla_send(0, st, frames, -1.0);
+}
+/* in: *ich channels, room for two at least; the new have_input */
+static int brick_in(float *in, int *ich, int frames, int on)
+{
+    if (atomic_load_explicit(&brick_now, memory_order_acquire) != BR_LISTEN) return on;
+    static float st[MAXFR * 2];
+    int got = bla_pull(0, st, frames, NULL), c = *ich;
+    if (atomic_load_explicit(&brick_mute, memory_order_relaxed)) memset(st, 0, sizeof(float) * 2 * (size_t)frames), got = 0;
+    if (c <= 2) { /* a stereo input, mono or none: the Brick's two channels are the input */
+        memcpy(in, st, sizeof(float) * 2 * (size_t)frames);
+        *ich = 2;
+        return got;
+    }
+    int a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2;
+    if (a + 1 >= c) a = 0;
+    for (int i = 0; i < frames; i++) in[i * c + a] = st[2 * i], in[i * c + a + 1] = st[2 * i + 1];
+    return got || on;
 }
 
 static void out_cb(void *ud, Uint8 *stream, int len)
@@ -661,24 +744,29 @@ static void out_cb(void *ud, Uint8 *stream, int len)
         int ich = live ? ar_channels(&ring) : 0;
         int on = live ? ar_pull(&ring, mc_in, frames, atomic_load_explicit(&in_block, memory_order_relaxed), t) : 0;
         on = ipad_in_mc(mc_in, &ich, frames, t, on);
+        on = brick_in(mc_in, &ich, frames, on);
         bt_update(&btime, t, frames, RATE);
-        memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)ch);
-        cfg.process_mc(mc_in, ich, mc_out, ch, frames, on, cfg.ud);
-        lt_mc(mc_in, ich, mc_out, ch, frames);
+        int och = ipad_och(ch);
+        memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)och);
+        cfg.process_mc(mc_in, ich, mc_out, och, frames, on, cfg.ud);
+        lt_mc(mc_in, ich, mc_out, och, frames);
         memset(stream, 0, (size_t)len);
-        emit_mc(mc_out, (float *)stream, (size_t)frames * (size_t)ch);
-        ipad_out_mc(mc_out, ch, frames, t);
+        brick_out(mc_out, och, frames); /* (first: out_mc may close mc_out up) */
+        out_mc(mc_out, och, (float *)stream, ch, frames, t);
         return;
     }
     int on = live ? ar_pull(&ring, in, frames, atomic_load_explicit(&in_block, memory_order_relaxed), t) : 0;
     if (!live) memset(in, 0, sizeof(float) * 2 * (size_t)frames);
+    int two = 2;
     on = ui_in(in, frames, t, on); /* (SAMPLE: the iPad's, in place of the interface's) */
+    on = brick_in(in, &two, frames, on);
     bt_update(&btime, t, frames, RATE);
     cfg.process(in, out, frames, on, cfg.ud);
     lt_step(in, out, frames);
     memset(stream, 0, (size_t)len);
     emit(out, (float *)stream, frames, ch, pair);
     ui_out(out, frames, t); /* (RECORD: the app's output, to the iPad too) */
+    brick_out(out, 2, frames);
 }
 
 /* DUPLEX, each period (duplex.c's thread): the input's pair straight in, the effects, out. No ring:
@@ -696,22 +784,24 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
     atomic_fetch_add_explicit(&out_calls, 1, memory_order_relaxed);
     int ch = atomic_load_explicit(&in_ch, memory_order_relaxed), a = atomic_load_explicit(&in_pair, memory_order_relaxed) * 2, b = a + 1, clips = 0;
     if (cfg.process_mc) { /* every channel, straight: the input's period as it came, the output's as the app makes it */
-        int och = atomic_load_explicit(&out_ch, memory_order_relaxed), ich = ch > 0 ? ch : 0;
+        int hch = atomic_load_explicit(&out_ch, memory_order_relaxed), och = ipad_och(hch), ich = ch > 0 ? ch : 0;
         for (size_t i = 0, n = (size_t)frames * (size_t)ich; i < n; i++)
             if (fabsf(cap[i]) >= 0.9999f) clips++;
         if (clips) atomic_fetch_add_explicit(&ring.clips, (unsigned)clips, memory_order_relaxed);
         int on = ich > 0;
-        if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) == UI_SAMPLE) { /* the iPad's in place of a pair */
+        if (atomic_load_explicit(&ui_mode_now, memory_order_relaxed) == UI_SAMPLE || /* the iPad's in place of a pair */
+            atomic_load_explicit(&brick_now, memory_order_relaxed) == BR_LISTEN) { /* or another Brick's */
             if (ich > 0) memcpy(mc_in, cap, sizeof(float) * (size_t)frames * (size_t)ich);
             on = ipad_in_mc(mc_in, &ich, frames, woke, on);
+            on = brick_in(mc_in, &ich, frames, on);
             cap = mc_in;
         }
         bt_update(&btime, woke, frames, RATE);
         memset(mc_out, 0, sizeof(float) * (size_t)frames * (size_t)och);
         cfg.process_mc(cap, ich, mc_out, och, frames, on, cfg.ud);
         lt_mc(cap, ich, mc_out, och, frames);
-        emit_mc(mc_out, play, (size_t)frames * (size_t)och);
-        ipad_out_mc(mc_out, och, frames, woke);
+        brick_out(mc_out, och, frames); /* (first: out_mc may close mc_out up) */
+        out_mc(mc_out, och, play, hch, frames, woke);
         return;
     }
     if (b >= ch) a = 0, b = ch > 1 ? 1 : 0; /* a pair the interface hasn't: the first; mono: both */
@@ -724,7 +814,8 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
         in[2 * i] = x, in[2 * i + 1] = y;
     }
     if (clips) atomic_fetch_add_explicit(&ring.clips, (unsigned)clips, memory_order_relaxed);
-    int on = ui_in(in, frames, woke, ch > 0); /* (SAMPLE: the iPad's, in place of the interface's) */
+    int on = ui_in(in, frames, woke, ch > 0), two = 2; /* (SAMPLE: the iPad's, in place of the interface's) */
+    on = brick_in(in, &two, frames, on);
     bt_update(&btime, woke, frames, RATE);
     cfg.process(in, out, frames, on, cfg.ud);
     lt_step(in, out, frames);
@@ -732,6 +823,7 @@ static void dx_period(const float *cap, float *play, int frames, void *ud)
     memset(play, 0, sizeof(float) * (size_t)frames * (size_t)och);
     emit(out, play, frames, och, atomic_load_explicit(&out_pair, memory_order_relaxed));
     ui_out(out, frames, woke); /* (RECORD: the app's output, to the iPad too) */
+    brick_out(out, 2, frames);
 }
 
 /* ---------------------------------------------------------------- the kernel's view */
@@ -1085,7 +1177,7 @@ static void open_in(const char *name)
     atomic_store(&in_ch, ch);
     atomic_store(&ring.ch, cfg.process_mc ? (ch < AR_MAXCH ? ch : AR_MAXCH) : 2); /* (every channel, or the pair) */
     ar_restart(&ring);
-    atomic_store(&in_pair, in_pair_want * 2 + 1 < ch ? in_pair_want : 0);
+    in_pair_fit(ch);
     atomic_store(&in_block, have.samples > 0 ? have.samples : buffer);
     lg("AUDIO", "in: %s, %d ch (pair %d), %d Hz, %d frames%s%s", name ? name : "default", ch, atomic_load(&in_pair) + 1, have.freq, have.samples,
        *rates ? ", rates " : "", rates);
@@ -1198,7 +1290,7 @@ static int start_duplex(const char *o, const char *i)
     int cho = native_channels(keep_o, 0, rates, sizeof rates, &pcm_o), chi = cfg.no_input ? 0 : native_channels(keep_i, 1, NULL, 0, &pcm_i);
     atomic_store(&out_ch, cho), atomic_store(&in_ch, chi);
     atomic_store(&out_pair, out_pair_want * 2 + 1 < cho ? out_pair_want : 0);
-    atomic_store(&in_pair, in_pair_want * 2 + 1 < chi ? in_pair_want : 0);
+    in_pair_fit(chi);
     atomic_store(&rt_out, 0), atomic_store(&rt_in, 0);
     atomic_store(&hw_period_a, 0), atomic_store(&last_call_ns, 0);
     if (atomic_load(&guard)) notes |= UA_NOTE_UNGUARD;
@@ -1250,6 +1342,9 @@ static void close_all(void)
 }
 
 static void ipad_up(int mode);
+static void brick_rate(void);
+static void brick_off(int link);
+static int brick_other_rate(void);
 
 /* UA_RATE_DEVICE: the rate for the interfaces about to open, decided, and the app told (once a rate) */
 static int follow_rate(const char *o, const char *i)
@@ -1263,6 +1358,7 @@ static int follow_rate(const char *o, const char *i)
         if (!buf_user) buffer = sdl_start();
         if (ipad_rebind) ui_stop(), ipad_up(ipad_mode); /* the iPad at the new rate too */
         else if (ipad_mode) ui_start(ipad_mode, r);
+        brick_rate(); /* and the other Brick told */
     }
     if (changed || !rate_told) {
         rate_told = 1;
@@ -1546,6 +1642,7 @@ static void reopen(const char *why)
 
 int ua_tick(void)
 {
+    if (brick_mode) brick_other_rate();
     if (!started) return 0;
     Uint32 now = SDL_GetTicks();
     watch(now);
@@ -1701,6 +1798,7 @@ void ua_stop(void)
     rts_irq_restore(&irq_saved), restore_pm(), tuned_card = -1;
     rts_noidle_close(&noidle_fd);
     started = 0;
+    if (brick_mode) brick_off(0);
     ipad_took_link = 0; /* (0.7.7) the app is closing: its clock link isn't set up again, whichever it stops first */
     if (ipad_mode) ua_set_ipad(UI_OFF); /* (the port let go, for the next app) */
     tune_stop(); /* (and if the app never gets here, the keeper puts it back as it ends) */
@@ -1730,7 +1828,7 @@ void ua_cycle_device(int capture, int dir)
 
 void ua_cycle_pair(int capture, int dir)
 {
-    int ch = atomic_load(capture ? &in_ch : &out_ch), np = ch / 2 > 0 ? ch / 2 : 1;
+    int ch = capture ? in_ch_now(atomic_load(&in_ch)) : atomic_load(&out_ch), np = ch / 2 > 0 ? ch / 2 : 1;
     int *w = capture ? &in_pair_want : &out_pair_want;
     *w = ((atomic_load(capture ? &in_pair : &out_pair) + dir) % np + np) % np;
     atomic_store(capture ? &in_pair : &out_pair, *w); /* takes effect at once: no reopening */
@@ -1794,7 +1892,9 @@ void ua_status(UaStatus *s)
     s->multichannel = cfg.process_mc != NULL;
     snprintf(s->key_out, sizeof s->key_out, "%s", out_key);
     s->in_auto = !*in_want, s->out_auto = !*out_want;
-    s->in_ch = atomic_load(&in_ch), s->out_ch = atomic_load(&out_ch);
+    s->in_ch = in_ch_now(atomic_load(&in_ch)), s->out_dev_ch = atomic_load(&out_ch), s->out_ch = out_ch_now(s->out_dev_ch);
+    if (!*s->in_name && ipad_mode == UI_SAMPLE) /* (no input of its own: the iPad is all of it) */
+        snprintf(s->in_name, sizeof s->in_name, "IPAD USB"), s->in_ch = ui_ch;
     s->in_pair = atomic_load(&in_pair), s->out_pair = atomic_load(&out_pair);
     s->buffer = buffer, s->buffer_auto = !buf_user;
     s->guard = atomic_load(&guard);
@@ -1907,11 +2007,13 @@ int ua_ipad(void)
 }
 
 int ua_ipad_port(void) { return ipad_mode ? ui_port() : 0; }
+int ua_ipad_channels(void) { return ipad_mode ? ui_ch : 2; }
 
 /* the iPad off, and the clock link given the port back if it was lent: 1 if it was */
 static int ipad_off(void)
 {
     ipad_mode = UI_OFF;
+    in_pair_fit(atomic_load(&in_ch));
     int back = ipad_took_link && link_follow_resume ? link_follow_resume() : 0;
     ipad_took_link = 0;
     return back;
@@ -1923,6 +2025,7 @@ static void ipad_up(int mode)
     char note[200] = "";
     char board[48] = "";
     plat_board(plat_get(), board, sizeof board);
+    ui_set_channels(cfg.process_mc ? ipad_ch : 2, rate_hz); /* (a stereo app has room for a pair) */
     const char *product = plat_is_pro(board) == 1 ? "Brick Pro" : "Brick";
     if (!ui_load(".", note, sizeof note) || !ui_gadget_up(mode, rate_hz, product, note, sizeof note)) {
         lg("AUDIO", "ipad: not set up: %s", note);
@@ -1930,6 +2033,7 @@ static void ipad_up(int mode)
         return;
     }
     ipad_mode = mode;
+    in_pair_fit(atomic_load(&in_ch));
     if (!ui_start(mode, rate_hz)) lg("AUDIO", "ipad: the stream won't start (no libasound)");
     lg("AUDIO", "ipad: %s%s", note, ipad_took_link ? "; the clock link off while it is" : "");
 }
@@ -1944,15 +2048,126 @@ void ua_set_ipad(int mode)
         lg("AUDIO", "ipad: off, the bottom port let go%s", back ? " (the clock link is back on it)" : "");
         return;
     }
+    if (brick_mode == BR_LISTEN) ua_set_brick(BR_OFF); /* (the same port) */
     if (!ipad_mode && link_follow_state && link_follow_stop && link_follow_state() > 0) /* (the port is the iPad's now) */
         link_follow_stop(), ipad_took_link = 1;
     ipad_up(mode);
 }
 
+void ua_set_ipad_channels(int ch)
+{
+    ch = ch >= 8 ? 8 : ch >= 4 ? 4 : 2;
+    if (ch == ipad_ch) return;
+    ipad_ch = ch;
+    if (ipad_mode) ui_stop(), ipad_up(ipad_mode); /* (the count is in the port's descriptors: set up anew) */
+}
+
 void ua_cycle_ipad(int dir)
 {
     if (ua_ipad() < 0) return;
-    ua_set_ipad(((ipad_mode + (dir > 0 ? 1 : -1)) % 3 + 3) % 3);
+    /* OFF, RECORD, RECORD 4 and 8 CH, SAMPLE, SAMPLE 4 and 8 CH: 4 and 8 where the app has them and the rate has room */
+    int w = 1 + (cfg.process_mc && ui_fit(4, rate_hz)) + (cfg.process_mc && ui_fit(8, rate_hz)), n = 1 + 2 * w;
+    int k = ipad_mode ? 1 + (ipad_mode - 1) * w + (ui_ch == 8 ? 2 : ui_ch == 4 ? 1 : 0) : 0;
+    k = ((k + (dir > 0 ? 1 : -1)) % n + n) % n;
+    int mode = k ? 1 + (k - 1) / w : UI_OFF, ch = k ? 2 << ((k - 1) % w) : ipad_ch;
+    if (mode == ipad_mode) ua_set_ipad_channels(ch);
+    else ipad_ch = ch, ua_set_ipad(mode); /* (the port set up once) */
+}
+
+/* ---------------------------------------------------------------- another Brick (0.9.1, blinkauto.h) */
+
+int ua_brick(void)
+{
+    if (!cfg.brick_name || !bla_lead_start || !link_follow_data) return -1;
+    const char *e = app_env(cfg.app, "BRICKAUDIO");
+    return e && *e == '0' ? -1 : brick_mode;
+}
+
+static int brick_start(int mode)
+{
+    BlConfig c = {.app = cfg.app, .name = cfg.brick_name, .rate = rate_hz, .nports = 1};
+    c.ports[0] = (BlinkPort){mode == BR_SEND ? BLINK_PORT_AUDIO_OUT : BLINK_PORT_AUDIO_IN, 0, 2, "MAIN"};
+    atomic_store(&brick_mute, 0);
+    if ((mode == BR_SEND ? bla_lead_start(&c, NULL) : bla_follow_start(&c)) != 0) return 0;
+    atomic_store_explicit(&brick_now, mode, memory_order_release);
+    return 1;
+}
+
+/* the sessions ended; LISTEN: the bottom port back as it was, with the app's clock link alone, or (the app closing:
+ * link 0) left to the app. A link set up only for this goes */
+static void brick_off(int link)
+{
+    int was = brick_mode;
+    brick_mode = BR_OFF;
+    atomic_store(&brick_now, BR_OFF);
+    bla_stop();
+    if (was != BR_LISTEN) return;
+    link_follow_data(0);
+    if (brick_own_link) link_follow_stop();
+    else if (link && link_follow_state() > 0) link_follow_stop(), link_follow_resume();
+    brick_own_link = 0;
+}
+
+void ua_set_brick(int mode)
+{
+    if (mode < BR_OFF || mode > BR_LISTEN || ua_brick() < 0 || mode == brick_mode) return;
+    if (brick_mode) brick_off(1);
+    if (mode == BR_OFF) { lg("AUDIO", "brick: off"); return; }
+    if (mode == BR_LISTEN) {
+        if (ipad_mode) ua_set_ipad(UI_OFF); /* (the same port; the app's link is back on it) */
+        brick_own_link = link_follow_state() <= 0;
+        link_follow_stop();
+        link_follow_data(1); /* the port again, with the channel beside the clock link */
+        if (!(brick_own_link ? link_follow_start(cfg.app, NULL, NULL, NULL) : link_follow_resume())) {
+            lg("AUDIO", "brick: the bottom port can't be set up to listen (the log's link: line says why)");
+            link_follow_data(0);
+            if (!brick_own_link) link_follow_resume();
+            brick_own_link = 0;
+            return;
+        }
+    }
+    brick_mode = mode;
+    if (!brick_start(mode)) {
+        lg("AUDIO", "brick: couldn't be started");
+        brick_off(1);
+        return;
+    }
+    lg("AUDIO", mode == BR_SEND ? "brick: the output goes to the Bricks listening on the top port's hub too, at %d Hz" :
+       "brick: listening on the bottom port at %d Hz, in place of the input", rate_hz);
+}
+
+void ua_cycle_brick(int dir)
+{
+    if (ua_brick() >= 0) ua_set_brick(((brick_mode + (dir > 0 ? 1 : -1)) % 3 + 3) % 3);
+}
+
+/* the audio runs at another rate now: the sessions again, at that one */
+static void brick_rate(void)
+{
+    if (!brick_mode) return;
+    atomic_store(&brick_now, BR_OFF);
+    bla_stop();
+    if (!brick_start(brick_mode)) brick_off(1);
+}
+
+/* LISTEN: the rate the other Brick's sound comes at if it isn't this one's (then not played), else 0 */
+static int brick_other_rate(void)
+{
+    int r = brick_mode == BR_LISTEN ? bla_rate(0) : 0;
+    if (r == rate_hz) r = 0;
+    if (atomic_exchange(&brick_mute, r != 0) != (r != 0) && r)
+        lg("AUDIO", "brick: the other Brick is at %d Hz, this one at %d: not played", r, rate_hz);
+    return r;
+}
+
+int ua_brick_peers(char *name, int n, int *rate)
+{
+    BlinkHello h;
+    memset(&h, 0, sizeof h);
+    int k = brick_mode ? bla_peers(&h) : 0, r = k ? brick_other_rate() : 0;
+    if (name && n > 0) snprintf(name, (size_t)n, "%s", k ? h.name : "");
+    if (rate) *rate = r;
+    return k;
 }
 
 void ua_cycle_clock(int dir)
