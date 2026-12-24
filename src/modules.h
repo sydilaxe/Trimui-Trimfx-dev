@@ -10,6 +10,7 @@
 #include "engine.h"
 #include "master/master.h"
 #include "midiverb2.h"
+#include "spectra.h"
 
 #define MOD_BLOCK 256
 
@@ -35,7 +36,7 @@ int tone_latency(void);
 float tone_gr_db(Tone *t);
 
 /* ------------------------------------------------------------ MOD */
-enum { MO_TRIPLE, MO_BARBER, MO_SPIRAL, MO_CHOIR, MO_DRIFT, MO_ORBIT, MO_LIQUID, MO_TIDE, MO_STRINGS, MO_N };
+enum { MO_TRIPLE, MO_BARBER, MO_SPIRAL, MO_CHOIR, MO_DRIFT, MO_ORBIT, MO_LIQUID, MO_TIDE, MO_STRINGS, MO_SPECTRAL, MO_N };
 #define STR_BANDS 40
 #define BARBER_VOICES 3
 #define BARBER_STAGES 12
@@ -80,6 +81,9 @@ typedef struct {
     /* strings (Haible's 40-band string filter) */
     Svf sb[STR_BANDS];
     float sg[STR_BANDS], sgain[STR_BANDS], sfbk[2], svac, sscan;
+    /* spectral */
+    Spectra *sp;
+    float xph;                                     /* where its ripples are, 0..1 */
     float gdt; /* SPIRAL's loop time, glided (tap_glide) */
     int gon;
 } Modu;
