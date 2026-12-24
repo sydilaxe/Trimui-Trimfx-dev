@@ -25,7 +25,7 @@ BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/
             lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c lib/brickio/padnav.c \
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
             lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c lib/brickio/namepop.c
-SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/net.c src/update.c $(BRICKIO)
+SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/perflog.c src/ringleds.c src/gfx.c src/update.c lib/brickio/https.c lib/brickio/appupdate.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
 CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
@@ -33,27 +33,16 @@ CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-in
 HOST_CC  ?= cc
 .DEFAULT_GOAL := all
 
-# --- Mbed TLS (Apache-2.0) for the updater's HTTPS, from a pinned release, not committed; each toolchain
-# builds its own libmbedtls.a from it with tools/mbedtls.mk (as in Conduit, Columbia Street, RadioScan, Jaffedrone)
-MBED_VER := 3.6.7
-MBED_SHA := a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6
-MBED_DIR := third_party/mbedtls
-MBED_URL := https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$(MBED_VER)/mbedtls-$(MBED_VER).tar.bz2
-MBED_SRC := $(MBED_DIR)/.v$(MBED_VER)
-$(MBED_SRC):
-	rm -rf $(MBED_DIR) && mkdir -p $(MBED_DIR)
-	curl -sSL -o $(MBED_DIR).tar.bz2 $(MBED_URL) || wget -qO $(MBED_DIR).tar.bz2 $(MBED_URL)
-	echo "$(MBED_SHA)  $(MBED_DIR).tar.bz2" | sha256sum -c --quiet || (rm -f $(MBED_DIR).tar.bz2; false)
-	tar -xjf $(MBED_DIR).tar.bz2 -C $(MBED_DIR) --strip-components=1
-	rm $(MBED_DIR).tar.bz2
-	touch $@
+# --- Mbed TLS (Apache-2.0) for the updater's HTTPS (brickio's https.c), from a pinned release, not committed; each
+# toolchain builds its own libmbedtls.a from it
+include lib/brickio/tools/mbedtls.mk
 
 build/zig/libmbedtls.a: $(MBED_SRC)
-	$(MAKE) -f tools/mbedtls.mk OUT=build/zig MBED_DIR=$(MBED_DIR) \
-		CC="$(ZIG) cc -target $(ZTARGET) -mcpu=$(CPU)" AR="$(ZIG) ar" MBED_CFLAGS=-O2
+	$(MAKE) -f $(MBED_MK) MBED_OUT=build/zig \
+		CC="$(ZIG) cc -target $(ZTARGET) -mcpu=$(CPU)" AR="$(ZIG) ar"
 
 build/host/libmbedtls.a: $(MBED_SRC)
-	$(MAKE) -f tools/mbedtls.mk OUT=build/host MBED_DIR=$(MBED_DIR) CC="$(HOST_CC)" AR=ar MBED_CFLAGS=-O2
+	$(MAKE) -f $(MBED_MK) MBED_OUT=build/host CC="$(HOST_CC)" AR=ar
 
 DEV_CC   = $(ZIG) cc -target $(ZTARGET) -mcpu=$(CPU)
 DEV_OBJ  := $(patsubst %.c,build/trimui/%.o,$(SRC))
@@ -66,12 +55,12 @@ build/trimui/$(APP): $(DEV_OBJ) build/sdl2/libSDL2-2.0.so.0 build/zig/libmbedtls
 
 build/trimui/%.o: %.c $(HDR) $(MBED_SRC)
 	@mkdir -p $(dir $@)
-	$(DEV_CC) $(CFLAGS) -DTFX_TRIMUI -I$(SDL_INC) -I$(MBED_DIR)/include -c -o $@ $<
+	$(DEV_CC) $(CFLAGS) -DTFX_TRIMUI -I$(SDL_INC) $(MBED_INC) -c -o $@ $<
 
 # a stand-in for the device's libSDL2-2.0.so.0, to link against (the firmware has the real one)
-build/sdl2/libSDL2-2.0.so.0: tools/mksdlstub.py $(SRC)
+build/sdl2/libSDL2-2.0.so.0: lib/brickio/tools/mksdlstub.py $(SRC)
 	@mkdir -p build/sdl2
-	python3 tools/mksdlstub.py build/sdl2/sdl2_stub.c $(SRC)
+	python3 lib/brickio/tools/mksdlstub.py build/sdl2/sdl2_stub.c $(SRC)
 	$(ZIG) cc -target $(ZTARGET) -shared -Wl,-soname,libSDL2-2.0.so.0 -o $@ build/sdl2/sdl2_stub.c
 
 # --- desktop
@@ -81,7 +70,7 @@ build/desktop/$(APP): $(HOST_OBJ) build/host/libmbedtls.a
 	$(HOST_CC) -o $@ $(HOST_OBJ) build/host/libmbedtls.a $(shell sdl2-config --libs) -lm -lpthread -ldl
 build/desktop/%.o: %.c $(HDR) $(MBED_SRC)
 	@mkdir -p $(dir $@)
-	$(HOST_CC) $(CFLAGS) $(shell sdl2-config --cflags | sed 's|-I\([^ ]*\)/SDL2|-I\1|') -I$(MBED_DIR)/include -c -o $@ $<
+	$(HOST_CC) $(CFLAGS) $(shell sdl2-config --cflags | sed 's|-I\([^ ]*\)/SDL2|-I\1|') $(MBED_INC) -c -o $@ $<
 
 # --- tests
 build/test_engine: tests/test_engine.c $(DSP) $(HDR)
@@ -102,9 +91,10 @@ test: build/test_engine build/test_aring build/test_duplex
 	build/test_duplex
 
 # the host updater: what the app does on A, from the command line (src/main_update.c)
-build/trimfx_update: src/net.c src/update.c src/main_update.c src/net.h src/update.h build/host/libmbedtls.a
-	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DTFX_VERSION='"$(VERSION)"' -I$(MBED_DIR)/include -o $@ \
-		src/net.c src/update.c src/main_update.c build/host/libmbedtls.a -lpthread
+UPD_SRC := lib/brickio/https.c lib/brickio/appupdate.c src/update.c src/main_update.c
+build/trimfx_update: $(UPD_SRC) lib/brickio/https.h lib/brickio/appupdate.h src/update.h build/host/libmbedtls.a
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DTFX_VERSION='"$(VERSION)"' $(MBED_INC) -Ilib/brickio -o $@ \
+		$(UPD_SRC) build/host/libmbedtls.a -lpthread
 update-test: build/trimfx_update
 	sh tools/update_test.sh
 wavs: build/bench_engine

@@ -613,8 +613,8 @@ TrimFX is GPL-3.0-or-later (`LICENSE`). It builds on:
 - **Conduit** (sydilaxe, GPL-3): the MidiVerb II Bloom emulation, exact and adjustable. That code
   follows thement's [midiverb_emulator](https://github.com/thement/midiverb_emulator) analysis.
 - **SP-1 Master** (sydilaxe, MIT, `src/master/`): the four mastering chains.
-- **The self-updater** (`src/update.c`, `src/net.c`, from Conduit, Columbia Street and RadioScan,
-  GPL-3) with **Mbed TLS** 3.6.7 (Apache-2.0, fetched at build time from its pinned release;
+- **The self-updater** (brickio's `appupdate.c` and `https.c`, GPL-3; `src/update.c` says which release and which
+  files are yours) with **Mbed TLS** 3.6.7 (Apache-2.0, fetched at build time from its pinned release;
   `LICENSE-mbedtls.txt` ships in the package) and the Mozilla CA bundle (`cacert.pem`, MPL-2.0).
 - **Trimui-Brick-Resources / Jaffedrone** (sydilaxe): input, LEDs, performance log, drawing and
   font (Noto Sans Mono, OFL), the SDL2 headers and the build approach.
