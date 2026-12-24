@@ -19,14 +19,14 @@ APP      := trimfx
 NAME     := TrimFX
 SDL_INC  := third_party/SDL2-2.30.9-headers
 VERSION  ?= $(shell sed -n 's/^\#define TFX_VERSION "\([^"]*\)".*/\1/p' src/main.c)
-DSP      := src/engine.c src/tone.c src/modu.c src/delay.c src/verb.c src/bloom.c src/midiverb2.c src/motion.c src/master/master.c
+DSP      := src/engine.c src/tone.c src/modu.c src/spectra.c src/delay.c src/verb.c src/bloom.c src/midiverb2.c src/motion.c src/master/master.c
 # lib/brickio: USB audio and MIDI for the TrimUI apps, shared (see lib/brickio/README.md)
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \
             lib/brickio/tune.c lib/brickio/kdrv.c lib/brickio/uapanel.c lib/brickio/padnav.c \
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
             lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c \
             lib/brickio/blink.c lib/brickio/blinkio.c lib/brickio/blinkauto.c lib/brickio/perflog.c \
-            lib/brickio/https.c lib/brickio/appupdate.c
+            lib/brickio/https.c lib/brickio/appupdate.c lib/brickio/namepop.c
 SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/ringleds.c src/gfx.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2

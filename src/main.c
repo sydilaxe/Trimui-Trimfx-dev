@@ -41,6 +41,7 @@
 #include "usbaudio.h"
 #include "uapanel.h"
 #include "padnav.h"
+#include "namepop.h"
 #include "uaroute.h"
 #include "https.h"
 #include "update.h"
@@ -304,7 +305,7 @@ static SDL_Surface *surf;
  * things (devices, save / load, the stick matrix) are in overlays opened from MASTER. */
 enum { COL_TONE, COL_MOD, COL_DELAY, COL_VERB, COL_MASTER, NCOL };
 enum { R_ALGO, R_K1, R_K2, R_K3, R_K4, R_MIX, NPROW };
-enum { MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
+enum { MR_IN, MR_OUT, MR_DRY, MR_LOOP, MR_TEMPO, MR_ORDER, MR_ROUTE, MR_SLOT, MR_SETUP, MR_STICKS, NMROW };
 #define MR_TOGS NMROW /* after the list: the sticks' three toggles, M L H (tog_sel picks one) */
 enum { OV_NONE, OV_SETUP, OV_STICKS, OV_MOTION, OV_DEEP, OV_ROUTING, NOV };
 /* the sound devices, buffer and latency test are on brickio's audio pop-up (hold MENU, or A on AUDIO) */
@@ -385,13 +386,14 @@ static void board_set(const Board *b)
 /* round whatever may change the board by hand: keep, then note */
 static Board kept;
 static void undo_keep(void) { board_get(&kept); }
-static void undo_now(int key)
+static void undo_now_at(int key, Uint32 ms)
 {
     static Board b;
     board_get(&b);
     if (!memcmp(&kept, &b, offsetof(Board, slot))) b = kept;
-    undo_note(&kept, &b, key, SDL_GetTicks());
+    undo_note(&kept, &b, key, ms);
 }
+static void undo_now(int key) { undo_now_at(key, SDL_GetTicks()); }
 
 /* what went from a to b, in a few words with b's value */
 static void change_name(const Board *a, const Board *b, char *o, int n)
@@ -419,6 +421,7 @@ static void change_name(const Board *a, const Board *b, char *o, int n)
     if (p->in_db != q->in_db) k++, snprintf(o, n, "IN %+.1f dB", q->in_db);
     if (p->out_db != q->out_db) k++, snprintf(o, n, "OUT %+.1f dB", q->out_db);
     if (p->dry != q->dry) k++, snprintf(o, n, "DRY %.0f%%", q->dry * 100.f);
+    if (p->loop != q->loop) k++, snprintf(o, n, "LOOP %.0f%%", q->loop * 100.f);
     if (p->bpm != q->bpm) k++, snprintf(o, n, "TEMPO %.1f BPM", q->bpm);
     if (p->order != q->order) k++, snprintf(o, n, "ORDER %s", eng_order_name(q->order));
     if (p->route != q->route) k++, snprintf(o, n, "ROUTE %s", eng_route_name(q->route));
@@ -509,6 +512,37 @@ static int axis_targets(int ax, Target out[2])
     return n;
 }
 
+/* ---------------------------------------------------------------- THROWS: played while a button is held, never kept */
+/* DELAY and REVERB: that footswitch the other way (off, it lets a word through and rings on). BUILD: the repeats' and
+ * the reverb's decay climb, and fall back. DROP: the input is shut and only the tails go on */
+enum { TH_DELAY, TH_VERB, TH_BUILD, TH_DROP, NTHROW };
+static const char *const THROW_NAME[NTHROW] = {"DELAY THROW", "REVERB THROW", "BUILD", "DROP"};
+static unsigned throw_pad, throw_midi; /* the ones held, a bit each: on R2 + the D-pad; over MIDI */
+static float build_amt;                /* how far BUILD has climbed, 0..1 */
+static int throwing(int t) { return (throw_pad | throw_midi) >> t & 1; }
+static void throw_set(unsigned *who, int t, int on)
+{
+    int was = throwing(t);
+    *who = on ? *who | 1u << t : *who & ~(1u << t);
+    if (throwing(t) && !was) toast("%s", THROW_NAME[t]);
+}
+/* a pedal as it sounds now, bypassed or not */
+static int off_now(int m) { return base.m[m].bypass ^ (m == M_DELAY ? throwing(TH_DELAY) : m == M_VERB ? throwing(TH_VERB) : 0); }
+static void throws(Patch *p)
+{
+    p->m[M_DELAY].bypass ^= throwing(TH_DELAY);
+    p->m[M_VERB].bypass ^= throwing(TH_VERB);
+    p->cut = throwing(TH_DROP) ? 1.f : 0.f;
+    if (build_amt <= 0.f) return;
+    for (int m = M_DELAY; m <= M_VERB; m++) {
+        ModState *s = &p->m[m];
+        const char *const *n = eng_info(m)->pname[s->algo];
+        for (int k = 0; k < 2; k++) /* (the first two knobs: every delay's and reverb's are there) */
+            if (!strcmp(n[k], "FEEDBACK") || !strcmp(n[k], "DECAY") || !strcmp(n[k], "CHANCE"))
+                s->p[s->algo][k] = fmaxf(s->p[s->algo][k], lerpf(s->p[s->algo][k], 0.95f, build_amt));
+    }
+}
+
 /* a target moved by d, on the board and on what the morph goes to alike */
 static void nudge(Sound *s, Target t, float d)
 {
@@ -547,6 +581,13 @@ static void build_live(float dt)
     if (drag) sound.a = base, sound.b = board_b, sound.morph = morph_at;
     sound.has_b = morph_to >= 0;
     memcpy(sound.mo, mo, sizeof mo);
+    static int devs;
+    int d = midi_count();
+    if (d < devs) throw_midi = 0; /* (unplugged while it held one: its letting go never comes) */
+    devs = d;
+    build_amt = clampf(build_amt + (throwing(TH_BUILD) ? dt / 2.f : -dt / 0.4f), 0.f, 1.f);
+    throws(&sound.a), throws(&sound.b);
+    if (throw_pad | throw_midi) toast_until = SDL_GetTicks() + 200;
     float v[NMOTION];
     for (int k = 0; k < NMOTION; k++) v[k] = atomic_load_explicit(&mo_now[k], memory_order_relaxed);
     morph_now = motion_render(&live, &sound, v);
@@ -606,13 +647,31 @@ static void target_step(Target *t, int dir)
 static void target_name(Target t, char *o, int n)
 {
     if (t.mod < 0) { snprintf(o, n, "NONE"); return; }
-    if (t.mod == TGT_MORPH) { snprintf(o, n, "MORPH"); return; }
+    if (t.mod >= TGT_MORPH) { snprintf(o, n, t.mod == TGT_LOOP ? "LOOP" : "MORPH"); return; }
     const ModInfo *mi = eng_info(t.mod);
     if (t.param < 0) snprintf(o, n, "%s LEVEL", mi->name);
     else {
         const char *pn = mi->pname[base.m[t.mod].algo][t.param];
         snprintf(o, n, "%s %s", mi->name, pn && *pn ? pn : "-");
     }
+}
+
+/* the slots' names, for SETUP and the name pop-up: "" an empty one */
+static char slot_name[16][48];
+static void slot_names(void)
+{
+    char path[600];
+    static Preset p;
+    for (int k = 0; k < 16; k++) {
+        slot_path(path, sizeof path, k);
+        slot_name[k][0] = 0;
+        if (preset_read(path, &p) == 0) snprintf(slot_name[k], sizeof slot_name[k], "%s", p.name);
+    }
+}
+static const char *slot_label(int k)
+{
+    static Patch p;
+    return *slot_name[k] ? slot_name[k] : patch_factory(&p, k % NFACTORY);
 }
 
 static void load_slot(int slot)
@@ -634,10 +693,41 @@ static void save_slot(int slot)
     Preset p;
     gather(&p);
     if (preset_write(path, &p) == 0) {
-        toast("SAVED TO SLOT %d", slot + 1);
+        toast("SAVED TO SLOT %d: %s", slot + 1, patch_name);
+        snprintf(slot_name[slot], sizeof slot_name[slot], "%s", patch_name);
         if (slot == morph_to) morph_slot(slot); /* (the morph goes to what is there now) */
     }
     else toast("SLOT %d NOT SAVED: CARD FULL?", slot + 1), perf_log("SAVE", "couldn't write %s", path);
+}
+
+/* Y on a slot: brickio's name pop-up. What is in the slot takes the name (its settings stay as they were saved), and so
+ * does the board if it came from there; an empty slot is saved to */
+static void name_open(void)
+{
+    char title[32];
+    snprintf(title, sizeof title, "NAME PRESET %d", preset_slot + 1);
+    np_open(&(NpOpen){.title = title, .name = *slot_name[preset_slot] ? slot_name[preset_slot] : patch_name});
+}
+static void name_button(BiButton b)
+{
+    static const signed char key[BI_COUNT] = {[BI_UP] = NP_UP + 1, [BI_DOWN] = NP_DOWN + 1, [BI_LEFT] = NP_LEFT + 1, [BI_RIGHT] = NP_RIGHT + 1,
+                                              [BI_A] = NP_A + 1, [BI_B] = NP_B + 1, [BI_X] = NP_X + 1, [BI_Y] = NP_Y + 1,
+                                              [BI_L1] = NP_L1 + 1, [BI_R1] = NP_R1 + 1, [BI_START] = NP_START + 1};
+    if (!key[b] || np_button(key[b] - 1) != NP_SAVED) return;
+    char nm[NP_NAME_MAX + 1], path[600];
+    np_result(nm, sizeof nm, NULL, NULL, 0);
+    if (!*nm) return;
+    for (char *c = nm; *c; c++) if (*c == '-') *c = ' '; /* (as the factory's are written) */
+    int here = !*slot_name[preset_slot] || !strcmp(patch_name, slot_name[preset_slot]); /* (SETUP: the slot chosen, not what plays) */
+    if (here) snprintf(patch_name, sizeof patch_name, "%s", nm), changed();
+    slot_path(path, sizeof path, preset_slot);
+    static Preset p;
+    if (preset_read(path, &p)) { save_slot(preset_slot); return; }
+    snprintf(p.name, sizeof p.name, "%s", nm);
+    if (preset_write(path, &p)) { toast("SLOT %d NOT NAMED: CARD FULL?", preset_slot + 1); return; }
+    snprintf(slot_name[preset_slot], sizeof slot_name[preset_slot], "%s", nm);
+    if (preset_slot == morph_to) morph_slot(morph_to);
+    toast("SLOT %d IS NOW %s", preset_slot + 1, nm);
 }
 
 static void tap_tempo(void)
@@ -768,7 +858,7 @@ static void stick_toggle(int which, int v)
 static int init_armed;
 /* what a MIDI mapping does (see the MIDI section) */
 enum { MA_PARAM, MA_MIX, MA_ALGO, MA_ALGOSTEP, MA_BYPASS, MA_FREEZE, MA_MASTER, MA_ORDER, MA_PAGE, MA_PAGETO,
-       MA_PRESET, MA_SAVE, MA_TAP, MA_STICK, MA_JOG, MA_MORPH, MA_N };
+       MA_PRESET, MA_SAVE, MA_TAP, MA_STICK, MA_JOG, MA_MORPH, MA_THROW, MA_N };
 static void update_row_a(void);
 static int midi_learn;      /* MIDI LEARN: on until B (or SELECT held) */
 static int learn_custom;    /* 1: a button chose the target (footswitch, freeze...), not the board */
@@ -963,6 +1053,7 @@ static void adjust(int dir, int big)
         case MR_IN: base.in_db = clampf(base.in_db + dir * (fine_now ? 0.1f : big ? 3.f : 0.5f), -24.f, 24.f); break;
         case MR_OUT: base.out_db = clampf(base.out_db + dir * (fine_now ? 0.1f : big ? 3.f : 0.5f), -24.f, 24.f); break;
         case MR_DRY: base.dry = clampf(base.dry + dir * step, 0.f, 1.f); break;
+        case MR_LOOP: base.loop = clampf(base.loop + dir * step, 0.f, 1.f); break;
         case MR_TEMPO: base.bpm = clampf(roundf(base.bpm + dir * (big ? 5.f : 1.f)), 40.f, 240.f); break;
         case MR_ORDER: base.order = (base.order + dir + NORDER) % NORDER; break;
         case MR_ROUTE: base.route = (base.route + dir + NROUTE) % NROUTE; break;
@@ -1023,6 +1114,8 @@ static void press_a_motion(void)
     changed();
 }
 
+static int foot_mod = -1, foot_n; /* the footswitch A is on now (-1 none), and which press it is */
+static Uint32 foot_at;
 static void press_a(void)
 {
     if (overlay == OV_SETUP) {
@@ -1087,8 +1180,9 @@ static void press_a(void)
         else if (sel[col] == MR_TOGS) stick_toggle(tog_sel, -1);
         return;
     }
-    /* the footswitch, from any knob of the pedal (DEEP is F1) */
+    /* the footswitch, from any knob of the pedal (DEEP is F1); held, only for as long as it is (foot_up) */
     bypass_toggle(col);
+    foot_mod = col;
 }
 
 /* ---------------------------------------------------------------- input */
@@ -1243,10 +1337,17 @@ static int pop_button(BiButton b)
     return 1;
 }
 
-/* R2 held: UNDO / REDO on L1 / R1, as in HI5, A / B on Y and A, and the recorder on START */
+/* R2 held: UNDO / REDO on L1 / R1, as in HI5, A / B on Y and A, the recorder on START, the throws on the D-pad */
+static signed char throw_btn[BI_COUNT]; /* the throw a D-pad button holds, + 1: until it is let go, whatever R2 does */
 static int combo(BiButton b)
 {
+    static const signed char TH[BI_COUNT] = {[BI_LEFT] = TH_DELAY + 1, [BI_RIGHT] = TH_VERB + 1, [BI_UP] = TH_BUILD + 1, [BI_DOWN] = TH_DROP + 1};
     if (!held[BI_R2]) return 0;
+    if (TH[b]) {
+        if (midi_learn && !overlay) learn_custom = 1, learn_act = MA_THROW, learn_mod = 0, learn_arg = (signed char)(TH[b] - 1), learn_last = -1;
+        else throw_btn[b] = TH[b], throw_set(&throw_pad, TH[b] - 1, 1);
+        return 1;
+    }
     switch (b) {
     case BI_L1: undo_go(-1); return 1;
     case BI_R1: undo_go(1); return 1;
@@ -1261,8 +1362,11 @@ static void button_act(BiButton b, int down)
 {
     /* MENU: held, brickio's audio pop-up; a tap quits (or closes the update prompt), as it is let go */
     if (b == BI_MENU) {
+        static int ate; /* it closed the name pop-up */
         if (held[b] == down) return;
         held[b] = down;
+        if (down && np_is_open()) { np_close(); ate = 1; return; }
+        if (!down && ate) { ate = 0; return; }
         if (down) uap_menu_press(SDL_GetTicks());
         else if (uap_menu_release(SDL_GetTicks()) == UAP_MENU_QUIT) {
             if (upd_open) update_button(b);
@@ -1274,12 +1378,14 @@ static void button_act(BiButton b, int down)
     held[b] = down;
     PnAction pa;
     int tap = (int)b < PN_COUNT && pn_button(&nav, (int)b, down, SDL_GetTicks(), &pa) && pa.kind == PN_TAP;
+    if (!down && (int)b < BI_COUNT && throw_btn[b]) throw_set(&throw_pad, throw_btn[b] - 1, 0), throw_btn[b] = 0;
     if (!down) { /* L2 / R2 alone: the algorithm back / on; with another button they were FINE and combo's */
-        if (tap && !uap_is_open() && !upd_open && !(midi_learn && !overlay)) algo_step(focus_mod, b == BI_R2 ? 1 : -1);
+        if (tap && !np_is_open() && !uap_is_open() && !upd_open && !(midi_learn && !overlay)) algo_step(focus_mod, b == BI_R2 ? 1 : -1);
         return;
     }
     if (pop_button(b)) return;
     if (upd_open) { update_button(b); return; }
+    if (np_is_open()) { name_button(b); return; }
     if (combo(b)) return;
     if (b == BI_SELECT) { sel_down_at = SDL_GetTicks(); sel_long = 0; }
     if (b != BI_A) init_armed = 0;
@@ -1336,7 +1442,10 @@ static void button_act(BiButton b, int down)
         if (overlay) { if (b == BI_B) overlay = OV_NONE; break; }
         adjust(b == BI_X ? 1 : -1, 0);
         break;
-    case BI_Y: stick_toggle(2, -1); break;
+    case BI_Y:
+        if (overlay == OV_SETUP ? ov_sel[OV_SETUP] == SR_SAVE || ov_sel[OV_SETUP] == SR_LOAD : !overlay && col == COL_MASTER && sel[col] == MR_SLOT) name_open();
+        else stick_toggle(2, -1);
+        break;
     case BI_SELECT: tap_tempo(); break;
     case BI_START: save_slot(preset_slot); break;
     case BI_L3: freeze_toggle(0); break;
@@ -1346,13 +1455,28 @@ static void button_act(BiButton b, int down)
     }
 }
 
+/* A let go: a tap leaves the footswitch where it put it; held, the pedal was on (or off) only for that long, and there
+ * is nothing to undo */
+#define FOOT_HOLD 400
+static void foot_up(void)
+{
+    int m = foot_mod;
+    foot_mod = -1;
+    if (m < 0 || SDL_GetTicks() - foot_at < FOOT_HOLD) return;
+    undo_keep();
+    bypass_toggle(m);
+    undo_now_at(-foot_n, foot_at);
+}
+
 /* a button, and what it changed kept for UNDO: a knob's turning as one change, every other press by itself */
 static void button(BiButton b, int down)
 {
+    if (!down && b == BI_A) { button_act(b, down); foot_up(); return; }
     if ((!down && b != BI_L2 && b != BI_R2) || (held[BI_R2] && (b == BI_L1 || b == BI_R1))) { button_act(b, down); return; }
     int one = col == COL_MASTER && !overlay && (sel[col] == MR_SLOT || sel[col] == MR_TOGS);
     undo_keep();
     button_act(b, down);
+    if (b == BI_A && foot_mod >= 0) { undo_now(-++foot_n); foot_at = SDL_GetTicks(); return; }
     undo_now((b == BI_X || b == BI_B) && !one ? UK_TURN : b == BI_LEFT || b == BI_RIGHT ? UK_ROW : b == BI_SELECT ? UK_TAP : 0);
 }
 
@@ -1362,7 +1486,7 @@ static void button(BiButton b, int down)
  * note on which channel does what. midimap.txt in the app folder, if there,
  * replaces the built-in template. */
 static const char *const MA_NAME[MA_N] = {"PARAM", "LEVEL", "ALGO", "ALGOSTEP", "BYPASS", "FREEZE", "MASTER", "ORDER",
-                                          "PAGE", "PAGETO", "PRESET", "SAVE", "TAP", "STICK", "JOG", "MORPH"};
+                                          "PAGE", "PAGETO", "PRESET", "SAVE", "TAP", "STICK", "JOG", "MORPH", "THROW"};
 #define MM_PAGE (-1)  /* the module on screen */
 #define MM_CHAN (-2)  /* by channel: 1 = the module on screen, 2..5 = TONE, MOD, DELAY, REVERB */
 static const char *const MM_NAME[NMOD + 2] = {"CHAN", "PAGE", "TONE", "MOD", "DELAY", "VERB"}; /* [mod + 2] */
@@ -1377,7 +1501,7 @@ static unsigned char mlast[2][16][128];
 /* the TRIMFX template (docs/midi.md); knobs per channel, the rest on any channel */
 static void midimap_default(void)
 {
-    nmap = 0;
+    nmap = 0, throw_midi = 0;
 #define MAP(c, n, a, m, g) mtab[nmap++] = (MidiMap){c, 0, n, a, m, g}
     for (int k = 0; k < 8; k++) MAP(-1, 21 + k, MA_PARAM, MM_CHAN, k);           /* knobs 1-8 */
     for (int m = 0; m < NMOD; m++) MAP(-1, 31 + m, MA_MIX, m, 0);                /* faders 1-4 */
@@ -1398,6 +1522,8 @@ static void midimap_default(void)
     MAP(-1, 89, MA_FREEZE, 0, 2); MAP(-1, 90, MA_BYPASS, MM_PAGE, 0);            /* PLAY: freeze both, STOP: footswitch */
     MAP(-1, 91, MA_SAVE, 0, 0);                                                  /* REC */
     MAP(-1, 92, MA_JOG, 0, 0);                                                   /* the jog wheel */
+    MAP(-1, 57, MA_THROW, 0, TH_DELAY); MAP(-1, 58, MA_THROW, 0, TH_VERB);       /* MUTE 7-8: throws, while held */
+    MAP(-1, 67, MA_THROW, 0, TH_BUILD); MAP(-1, 68, MA_THROW, 0, TH_DROP);       /* REC 7-8 */
     MAP(-1, 1, MA_MORPH, 0, 0);                                                  /* a keyboard's modulation wheel */
 #undef MAP
 }
@@ -1495,7 +1621,9 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
         case 0: base.in_db = -24.f + 48.f * v; toast("IN %+.1f dB", base.in_db); break;
         case 1: base.out_db = -24.f + 48.f * v; toast("OUT %+.1f dB", base.out_db); break;
         case 2: base.dry = v; toast("DRY %.0f%%", v * 100.f); break;
-        default: base.bpm = roundf(40.f + 200.f * v); toast("TEMPO %.0f BPM", base.bpm); break;
+        case 3: base.bpm = roundf(40.f + 200.f * v); toast("TEMPO %.0f BPM", base.bpm); break;
+        case 4: base.loop = v; toast("LOOP %.0f%%", v * 100.f); break;
+        default: return;
         }
         break;
     case MA_ORDER:
@@ -1510,6 +1638,7 @@ static void midi_apply(const MidiMap *m, int ch, int val, int rise)
     case MA_TAP: if (rise) tap_tempo(); return;
     case MA_STICK: if (rise) stick_toggle(m->arg, -1); return;
     case MA_MORPH: morph_at = v; toast(morph_to < 0 ? "MORPH %.0f%%  (NO SLOT CHOSEN: MOTION)" : "MORPH %.0f%%", v * 100.f); break;
+    case MA_THROW: if (m->arg >= 0 && m->arg < NTHROW) throw_set(&throw_midi, m->arg, m->note ? val > 0 : val >= 64); return;
     case MA_JOG: {
         /* relative: 1..63 up, 65..127 down (two's complement); 64 nothing */
         int d = val < 64 ? val : val - 128;
@@ -1534,8 +1663,8 @@ static int learn_target(MidiMap *m)
     m->mod = 0;
     m->arg = 0;
     if (col == COL_MASTER) {
-        static const int R[] = {MR_IN, MR_OUT, MR_DRY, MR_TEMPO};
-        for (int i = 0; i < 4; i++) if (sel[col] == R[i]) { m->act = MA_MASTER; m->arg = (signed char)i; return 1; }
+        static const int R[] = {MR_IN, MR_OUT, MR_DRY, MR_TEMPO, MR_LOOP};
+        for (int i = 0; i < 5; i++) if (sel[col] == R[i]) { m->act = MA_MASTER; m->arg = (signed char)i; return 1; }
         if (sel[col] == MR_ORDER) { m->act = MA_ORDER; m->arg = 1; return 1; }
         if (sel[col] == MR_SLOT) { m->act = MA_PRESET; m->arg = 1; return 1; }
         return 0;
@@ -1550,7 +1679,8 @@ static int learn_target(MidiMap *m)
 
 static void learn_name(const MidiMap *m, char *o, int n)
 {
-    if (m->act == MA_MASTER) { static const char *const N[] = {"IN", "OUT", "DRY", "TEMPO"}; snprintf(o, n, "MASTER %s", N[m->arg & 3]); return; }
+    if (m->act == MA_MASTER) { static const char *const N[] = {"IN", "OUT", "DRY", "TEMPO", "LOOP"}; snprintf(o, n, "MASTER %s", m->arg >= 0 && m->arg < 5 ? N[(int)m->arg] : "-"); return; }
+    if (m->act == MA_THROW) { snprintf(o, n, "%s", m->arg >= 0 && m->arg < NTHROW ? THROW_NAME[(int)m->arg] : "-"); return; }
     if (m->act == MA_ORDER) { snprintf(o, n, "ORDER"); return; }
     if (m->act == MA_PRESET) { snprintf(o, n, "PRESET"); return; }
     if (m->act == MA_FREEZE) { snprintf(o, n, "FREEZE %s", m->arg == 2 ? "ALL" : m->arg ? "REVERB" : "DELAY"); return; }
@@ -1570,6 +1700,7 @@ static void learn_on(int on)
     midi_learn = on;
     learn_custom = 0;
     learn_last = -1;
+    throw_midi = 0;
     toast(on ? "MIDI LEARN ON" : "MIDI LEARN OFF");
 }
 
@@ -1648,7 +1779,8 @@ static void repeats(void)
     int n = pn_tick(&nav, now, r, 8);
     for (int i = 0; i < n; i++) {
         BiButton b = (BiButton)r[i].button;
-        if (!held[b]) continue;
+        if (!held[b] || throw_btn[b]) continue;
+        if (np_is_open()) { if (b <= BI_RIGHT) name_button(b); continue; }
         int turn = overlay ? b == BI_LEFT || b == BI_RIGHT : b == BI_X || b == BI_B;
         if (!turn) {
             if (b == BI_X || b == BI_B) continue; /* in an overlay: B closes, X does nothing */
@@ -1990,7 +2122,7 @@ static void pedal(int x, int m, int pass)
     static const char *const CODE[NMOD] = {"TF0101", "TF0401", "TF0501", "TF0901"};
     const ModInfo *mi = eng_info(m);
     const ModState *ms = &base.m[m];
-    int a = ms->algo, on = !ms->bypass, focused = col == m && !overlay, s = sel[m];
+    int a = ms->algo, on = !off_now(m), focused = col == m && !overlay, s = sel[m];
     int y = PED_Y;
     if (pass) {
         if (route_which() != RP_CHAIN) {
@@ -2132,6 +2264,7 @@ static void master_strip(int x, int w, int pass)
         case MR_IN: snprintf(lab, sizeof lab, "IN"); snprintf(v, sizeof v, "%+.1f", base.in_db); break;
         case MR_OUT: snprintf(lab, sizeof lab, "OUT"); snprintf(v, sizeof v, "%+.1f", base.out_db); break;
         case MR_DRY: snprintf(lab, sizeof lab, "DRY"); snprintf(v, sizeof v, base.dry < 0.005f ? "OFF" : "%.0f%%", base.dry * 100.f); break;
+        case MR_LOOP: snprintf(lab, sizeof lab, "LOOP"); snprintf(v, sizeof v, base.loop < 0.005f ? "OFF" : "%.0f%%", base.loop * 100.f); break;
         case MR_TEMPO: snprintf(lab, sizeof lab, "BPM"); snprintf(v, sizeof v, "%.0f", base.bpm); break;
         case MR_ORDER: snprintf(lab, sizeof lab, "ORDER"); snprintf(v, sizeof v, "%d", base.order + 1); break;
         case MR_ROUTE:
@@ -2148,17 +2281,17 @@ static void master_strip(int x, int w, int pass)
         stamp(x + w - 12 - stamp_w(v, 0, 1), ry, v, 0, 1);
     }
     /* the preset's name on tape, and the chain's order */
-    int ny = ry0 + NMROW * 26 + 8; /* (rows 26 apart: nine fit where eight at 29 did) */
+    int ny = ry0 + NMROW * 26 + 8; /* (rows 26 apart: ten fit) */
     char nm[48];
-    int tyy = ny + 108;
+    int tyy = ny + 90;
     if (!pass) {
     snprintf(nm, sizeof nm, "%s", eng_order_name(base.order));
     stamp_c(x + w / 2, ny, nm, 0, 0);
     snprintf(nm, sizeof nm, "%s", patch_name);
     fit(nm, w - 30);
     int tw = gfx_text_w(nm, FONT_SMALL) + 16;
-    gfx_fill(x + w / 2 - tw / 2, ny + 26, tw, 24, 0x14161a);
-    text_c(x + w / 2, ny + 27, nm, 0xf2f2f2, FONT_SMALL);
+    gfx_fill(x + w / 2 - tw / 2, ny + 22, tw, 24, 0x14161a);
+    text_c(x + w / 2, ny + 23, nm, 0xf2f2f2, FONT_SMALL);
     /* the two joysticks: where the sticks are, and what they move */
     /* the sticks' three toggles: M matrix, L latch, H hold (the D-pad reaches them under the list; A flips, Y is HOLD) */
     int ton = focused && sel[COL_MASTER] == MR_TOGS;
@@ -2168,7 +2301,7 @@ static void master_strip(int x, int w, int pass)
     }
     float av[NAX];
     axes(av);
-    int m = focus_mod, a = base.m[m].algo, sz = 88;
+    int m = focus_mod, a = base.m[m].algo, sz = 84;
     for (int s = 0; s < 2; s++) {
         int cy = tyy + 54 + sz / 2 + s * (sz + 30);
         if (pass) { joystick(x + w / 2, cy, sz, av[2 * s], av[2 * s + 1], stick_matrix ? 0x8a8c90 : AXCOL[2 * s], s); continue; }
@@ -2210,7 +2343,7 @@ static void led_model(void)
             float *pv = n ? target_ptr(&live, tg[0]) : NULL;
             if (pv) {
                 v[a] = *pv;
-                if (a == 0 || c == 0x404040) c = MODCOL[tg[0].mod];
+                if (a == 0 || c == 0x404040) c = tg[0].mod < NMOD ? MODCOL[tg[0].mod] : 0xc8c8c8;
             }
         }
         float px = 2.f * v[0] - 1.f, py = 2.f * v[1] - 1.f;
@@ -2228,7 +2361,7 @@ static void led_model(void)
         int m = ord[k];
         uint32_t *b = &led_bar[2 * k];
         int frozen = (m == M_DELAY && base.freeze_dly) || (m == M_VERB && base.freeze_verb);
-        if (base.m[m].bypass) {
+        if (off_now(m)) {
             b[0] = b[1] = m == focus_mod && col < COL_MASTER ? 0x401010 : 0;
             continue;
         }
@@ -2497,8 +2630,8 @@ static void draw_overlay(void)
                 else if (clock_mode == CLK_SEND) snprintf(v, sizeof v, "SEND %.0f BPM  < >", base.bpm);
                 else snprintf(v, sizeof v, "OFF  < >");
                 break;
-            case SR_SAVE: snprintf(lab, sizeof lab, "SAVE TO SLOT"); snprintf(v, sizeof v, "%d  (A)", preset_slot + 1); break;
-            case SR_LOAD: snprintf(lab, sizeof lab, "LOAD SLOT"); snprintf(v, sizeof v, "%d  (A)", preset_slot + 1); break;
+            case SR_SAVE: snprintf(lab, sizeof lab, "SAVE TO SLOT"); snprintf(v, sizeof v, "%d %s  (A)   NAME (Y)", preset_slot + 1, *slot_name[preset_slot] ? slot_name[preset_slot] : "EMPTY"); break;
+            case SR_LOAD: snprintf(lab, sizeof lab, "LOAD SLOT"); snprintf(v, sizeof v, "%d %s  (A)", preset_slot + 1, slot_label(preset_slot)); break;
             case SR_FACTORY: { Patch tmp; snprintf(lab, sizeof lab, "FACTORY"); snprintf(v, sizeof v, "%d %s  (A)", factory_pick + 1, patch_factory(&tmp, factory_pick)); } break;
             case SR_MIDI: snprintf(lab, sizeof lab, "MIDI LEARN"); snprintf(v, sizeof v, "%s  (A)", midi_count() ? midi_name() : "NO MIDI DEVICE"); break;
             case SR_MIDIMAP: snprintf(lab, sizeof lab, "MIDI MAP"); snprintf(v, sizeof v, "%d MAPPINGS   TEMPLATE (A)", nmap); break;
@@ -2578,7 +2711,7 @@ static uint64_t box_hash(int k, int m)
     if (m >= 0) {
         const ModState *ms = &base.m[m];
         int a = ms->algo;
-        h = hmix(h, sel[m]), h = hmix(h, a), h = hmix(h, ms->bypass), h = hmix(h, q(ms->mix)), h = hmix(h, qlive(live.m[m].mix));
+        h = hmix(h, sel[m]), h = hmix(h, a), h = hmix(h, off_now(m)), h = hmix(h, q(ms->mix)), h = hmix(h, qlive(live.m[m].mix));
         h = hmix(h, q(base.bpm)); /* a readout locked to the tempo says its time */
         h = hmix(h, m == M_DELAY ? base.freeze_dly : m == M_VERB ? base.freeze_verb : 0);
         for (int p = 0; p < NBOARD; p++) h = hmix(h, q(ms->p[a][p])), h = hmix(h, qlive(live.m[m].p[a][p]));
@@ -2587,7 +2720,7 @@ static uint64_t box_hash(int k, int m)
         for (int i = 0; i < NMOTION; i++)
             for (int t = 0; t < 2; t++) h = hmix(h, index_of(mo[i].to[t]));
     } else {
-        h = hmix(h, sel[COL_MASTER]), h = hmix(h, q(base.in_db)), h = hmix(h, q(base.out_db)), h = hmix(h, q(base.dry)), h = hmix(h, q(base.bpm));
+        h = hmix(h, sel[COL_MASTER]), h = hmix(h, q(base.in_db)), h = hmix(h, q(base.out_db)), h = hmix(h, q(base.dry)), h = hmix(h, q(base.loop)), h = hmix(h, q(base.bpm));
         h = hmix(h, base.order), h = hmix(h, base.route), h = hmix(h, route_which()), h = hmix(h, preset_slot), h = hmix(h, stick_latch), h = hmix(h, hold_on), h = hmix(h, base.m[focus_mod].algo);
         for (const char *c = patch_name; *c; c++) h = hmix(h, *c);
     }
@@ -2658,6 +2791,11 @@ static void draw(void)
         d.cw = gfx_text_w("M", FONT_SMALL), d.lh = gfx_font_h(FONT_SMALL) + 6;
         gfx_fill_a(0, 0, W, H, 0x000000, 150);
         uap_draw(&d, 112, 60, W - 224, H - 120);
+    }
+    if (np_is_open()) {
+        const UapDraw d = {pop_fill, pop_text, gfx_text_w("M", FONT_SMALL), gfx_font_h(FONT_SMALL) + 6, 0, C_BG, C_LINE, C_ACC, C_TEXT, C_DIM, C_PANEL2, C_GOOD, C_BAD, NULL};
+        gfx_fill_a(0, 0, W, H, 0x000000, 150);
+        np_draw(&d, 112, 60, W - 224, H - 120);
     }
     if (upd_open) {
         const UpdateStatus *u = update_status();
@@ -2819,7 +2957,7 @@ static void tour(const char *path)
     static const struct { int col, sel, ov; const char *tag; } S[] = {
         {COL_MOD, R_K1, OV_NONE, "board_mod"}, {COL_VERB, R_K2, OV_NONE, "board_verb"}, {COL_MASTER, MR_TEMPO, OV_NONE, "board_master"},
         {COL_MASTER, MR_SETUP, OV_SETUP, "setup"}, {COL_MASTER, MR_STICKS, OV_STICKS, "sticks"}, {COL_MASTER, MR_STICKS, OV_MOTION, "motion"},
-        {COL_MOD, R_ALGO, OV_DEEP, "deep_mod"}, {COL_VERB, R_ALGO, OV_DEEP, "deep_verb"}, {COL_DELAY, R_ALGO, OV_NONE, "board_algo"}, {COL_MASTER, MR_TOGS, OV_NONE, "board_toggles"},
+        {COL_MOD, R_ALGO, OV_DEEP, "deep_mod"}, {COL_MASTER, MR_SLOT, OV_NONE, "board_preset"}, {COL_VERB, R_ALGO, OV_DEEP, "deep_verb"}, {COL_DELAY, R_ALGO, OV_NONE, "board_algo"}, {COL_MASTER, MR_TOGS, OV_NONE, "board_toggles"},
     };
     for (unsigned i = 0; i < sizeof S / sizeof *S; i++) {
         set_col(S[i].col);
@@ -2834,6 +2972,23 @@ static void tour(const char *path)
         shot(path, S[i].tag);
     }
     overlay = OV_NONE;
+    /* a preset being named; SPECTRAL and its DEEP page; a throw */
+    preset_slot = 2, set_col(COL_MASTER), sel[col] = MR_SLOT;
+    name_open();
+    draw();
+    shot(path, "name");
+    np_close(), preset_slot = 0;
+    base.m[M_MOD].algo = eng_info(M_MOD)->nalgo - 1, base.loop = 0.35f, base.m[M_DELAY].bypass = 1, throw_pad = 1u << TH_DELAY;
+    set_col(COL_MOD), sel[col] = R_K3;
+    toast("%s", THROW_NAME[TH_DELAY]);
+    build_live(0.f);
+    draw();
+    shot(path, "board_throw");
+    throw_pad = 0, toast_until = 0, overlay = OV_DEEP;
+    build_live(0.f);
+    draw();
+    shot(path, "deep_spectral");
+    overlay = OV_NONE, base.m[M_MOD].algo = 0, base.loop = 0.f, base.m[M_DELAY].bypass = 0;
     /* A / B: on B */
     set_col(COL_DELAY), sel[col] = R_K2;
     cmp_flip();
@@ -3065,6 +3220,92 @@ static void nav_undo(void)
     unlink(path);
 }
 
+/* the footswitch held, the throws, LOOP, a preset's name */
+static void nav_play(void)
+{
+    static Board a, b;
+    char path[600];
+    adopt_factory(0), undo_reset(), cmp_on = cmp_side = 0;
+    overlay = OV_NONE, set_col(COL_DELAY), sel[COL_DELAY] = R_K2;
+    base.m[M_DELAY].bypass = 1;
+    board_get(&a);
+    button(BI_A, 1);
+    int on = !base.m[M_DELAY].bypass;
+    SDL_Delay(FOOT_HOLD + 50);
+    button(BI_A, 0);
+    nav_check("A held: the pedal on for as long, then off again", on && board_same(&a));
+    nav_combo(BI_L1); nav_check("... and nothing to undo", strstr(toast_msg, "NOTHING TO UNDO") != NULL);
+    nav_tap(BI_A); nav_check("... a tap still stays", !base.m[M_DELAY].bypass);
+    nav_combo(BI_L1); nav_check("... and is undone", board_same(&a));
+
+    button(BI_R2, 1), button(BI_LEFT, 1), build_live(0.02f);
+    nav_check("R2 + <-: DELAY on while held, the cursor where it was", !live.m[M_DELAY].bypass && !off_now(M_DELAY) && board_same(&a) && col == COL_DELAY && sel[col] == R_K2);
+    button(BI_R2, 0), build_live(0.02f);
+    nav_check("... R2 let go first: still on, and no algorithm step", !live.m[M_DELAY].bypass && board_same(&a));
+    button(BI_LEFT, 0), build_live(0.02f);
+    nav_check("... let go: off", live.m[M_DELAY].bypass && !throw_pad);
+    float fb = live.m[M_DELAY].p[base.m[M_DELAY].algo][1], dc = live.m[M_VERB].p[base.m[M_VERB].algo][0];
+    button(BI_R2, 1), button(BI_UP, 1);
+    for (int i = 0; i < 110; i++) build_live(0.02f);
+    nav_check("R2 + up: feedback and decay climb", live.m[M_DELAY].p[base.m[M_DELAY].algo][1] > fb + 0.1f && live.m[M_VERB].p[base.m[M_VERB].algo][0] > dc + 0.1f);
+    button(BI_UP, 0), button(BI_DOWN, 1);
+    for (int i = 0; i < 30; i++) build_live(0.02f);
+    nav_check("... and fall back; R2 + down: the input shut", live.m[M_DELAY].p[base.m[M_DELAY].algo][1] == fb && live.cut == 1.f);
+    button(BI_DOWN, 0), button(BI_R2, 0), build_live(0.02f);
+    nav_check("... and open, the board untouched", live.cut == 0.f && board_same(&a));
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 58, .val = 127}), build_live(0.f);
+    int in = live.m[M_VERB].bypass != base.m[M_VERB].bypass;
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 58, .val = 0}), build_live(0.f);
+    nav_check("a MIDI button throws the reverb while held", in && live.m[M_VERB].bypass == base.m[M_VERB].bypass);
+    learn_on(1), nav_combo(BI_DOWN);
+    midi_event(&(MidiEv){.type = MIDI_NOTE, .note = 1, .ch = 2, .num = 40, .val = 90});
+    learn_on(0);
+    midi_event(&(MidiEv){.type = MIDI_NOTE, .note = 1, .ch = 2, .num = 40, .val = 20}), build_live(0.f);
+    in = live.cut == 1.f;
+    midi_event(&(MidiEv){.type = MIDI_NOTE, .note = 1, .ch = 2, .num = 40, .val = 0}), build_live(0.f);
+    nav_check("a pad learned for DROP, held softly", in && live.cut == 0.f);
+    midimap_path(path, sizeof path), unlink(path), midimap_default();
+
+    set_col(COL_MASTER), sel[col] = MR_LOOP;
+    for (int i = 0; i < 5; i++) nav_tap(BI_X);
+    build_live(0.f);
+    nav_check("LOOP turns up", fabsf(live.loop - 0.05f) < 1e-4f);
+    nav_combo(BI_L1); nav_check("... undone as one, and named", board_same(&a) && strstr(toast_msg, "UNDONE: LOOP"));
+    Target t = target_of(index_of((Target){TGT_LOOP, 0, 0.f}));
+    char nm[64];
+    target_name(t, nm, sizeof nm);
+    matrix[0][0] = (Target){TGT_LOOP, 0, 1.f}, stick_matrix = 1, sx[0] = 0.5f, build_live(0.f), led_model();
+    nav_check("a stick plays LOOP", !strcmp(nm, "LOOP") && fabsf(live.loop - 0.5f) < 1e-4f);
+    sx[0] = 0.f;
+
+    /* a preset's name: what is in the slot keeps its settings, the board takes the name, and it can be undone */
+    snprintf(path, sizeof path, "%s/presets", app_dir), mkdir(path, 0755);
+    preset_slot = 14;
+    slot_path(path, sizeof path, preset_slot);
+    adopt_factory(1), save_slot(preset_slot), undo_reset();
+    float was = base.in_db;
+    set_col(COL_MASTER), sel[col] = MR_IN, nav_tap(BI_X);
+    sel[col] = MR_SLOT;
+    int h = hold_on;
+    nav_tap(BI_Y);
+    nav_check("Y on PRESET: the name pop-up, not HOLD", np_is_open() && hold_on == h);
+    button(BI_MENU, 1), button(BI_MENU, 0);
+    nav_check("... MENU closes it, not TrimFX", !np_is_open() && running);
+    nav_tap(BI_Y);
+    nav_tap(BI_A); /* the keyboard */
+    nav_tap(BI_B), nav_tap(BI_B), nav_tap(BI_B);
+    nav_tap(BI_START);
+    for (int i = 0; i < 4 && np_is_open(); i++) nav_tap(BI_DOWN), nav_tap(BI_A);
+    Preset p;
+    nav_check("... typed and saved: ASCENS", !np_is_open() && !strcmp(patch_name, "ASCENS") && !strcmp(slot_name[14], "ASCENS"));
+    nav_check("... in the slot too, its settings as saved", preset_read(path, &p) == 0 && !strcmp(p.name, "ASCENS") && p.patch.in_db == was && base.in_db != was);
+    board_get(&b);
+    nav_combo(BI_L1); nav_check("... undone on the board", !strcmp(patch_name, "ASCENSION"));
+    unlink(path), slot_names();
+    nav_check("an empty slot has no name", !*slot_name[14]);
+    preset_slot = 0, stick_matrix = 0, matrix_defaults(matrix), undo_reset();
+}
+
 static int nav_test(void)
 {
     nav_init();
@@ -3150,6 +3391,7 @@ static int nav_test(void)
     nav_tap(BI_B); nav_check("B closes MOTION", overlay == OV_NONE);
     preset_slot = 0;
     nav_undo();
+    nav_play();
     adopt_factory(0);
     nav_files();
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
@@ -3204,6 +3446,7 @@ int main(int argc, char **argv)
     build_live(0.f);
     publish(&sound);
     midimap_load();
+    slot_names();
     /* the self-updater: on by default on the TrimUI; TFX_UPDATE=0 (in launch.sh) turns it off,
      * TFX_UPDATE=1 turns it on in a desktop build */
 #ifdef TFX_TRIMUI

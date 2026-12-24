@@ -32,6 +32,7 @@ typedef struct {
     ModState m[NMOD];
     float in_db, out_db;          /* -24..+24 */
     float dry;                    /* the dry input added at the very end, 0..1 (0 for an FX send) */
+    float loop;                   /* LOOP: how much of what the effects make goes round into TONE again, 0..1 */
     float bpm;                    /* tempo for the rhythmic delay, 40..240 */
     int order;                    /* 0..NORDER-1: the order of MOD, DELAY, REVERB */
     int route;                    /* ROUTE_SERIES or ROUTE_SEND: what MOD, DELAY and REVERB hear */
@@ -39,6 +40,7 @@ typedef struct {
     /* not a setting (never saved): where a MIDI clock being followed is at this block's start, in 16th
      * notes (brickio's mcbeat), or -1 while none leads. Tempo-synced LFOs and repeats then sit on its beat */
     double pos16;
+    float cut;                    /* nor this: the input (and DRY) held shut, 0 open .. 1 shut (a DROP) */
 } Patch;
 
 /* ROUTE_SERIES: each module hears only the wet of the one before it (TONE's, for the first).

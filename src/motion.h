@@ -11,11 +11,13 @@
 #pragma once
 #include "engine.h"
 
-/* what a stick axis or a modulator moves: param -1 is LEVEL; mod -1 nothing; mod TGT_MORPH the morph */
+/* what a stick axis or a modulator moves: param -1 is LEVEL; mod -1 nothing; mod TGT_MORPH the morph;
+ * TGT_LOOP LOOP */
 typedef struct { int mod, param; float depth; } Target;
 #define TGT_MORPH NMOD
-/* the targets in a row, to step through: NONE, MORPH, then per module LEVEL, P1..P16 */
-#define NTARGET (2 + NMOD * (1 + NPARAM))
+#define TGT_LOOP (NMOD + 1)
+/* the targets in a row, to step through: NONE, MORPH, LOOP, then per module LEVEL, P1..P16 */
+#define NTARGET (3 + NMOD * (1 + NPARAM))
 Target target_of(int i);
 int index_of(Target t);
 int target_ok(Target t);

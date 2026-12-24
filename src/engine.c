@@ -11,6 +11,7 @@
 #include "modules.h"
 
 #define TONE_LAT 64 /* >= tone_latency() */
+#define LOOP_LEN (2 * MOD_BLOCK) /* what goes round is MOD_BLOCK samples late, whatever the block */
 #define PARAM_STEP 32 /* frames: how often the modules see the gliding parameters move */
 
 typedef struct {
@@ -53,6 +54,10 @@ struct Engine {
     Lane ln[NMOD + 1];  /* each module's own (when it has an input or an output of its own), and the main one */
     int split;          /* the block running is routed (engine_process_routed): ROUTE not used */
     int route;          /* the ROUTE running */
+    /* LOOP: the effects' sound on its way back into TONE */
+    float loop[2][LOOP_LEN], loop_g, loop_hp[2], loop_lp[2], loop_env;
+    unsigned loop_w;
+    int looping;
     float rdip;         /* the effects' level around a ROUTE change: 1 .. 0 */
     float in_pk[2], out_pk[2];
     float lane_in_pk[NMOD], lane_out_pk[NMOD];
@@ -255,6 +260,7 @@ void engine_reset(Engine *e)
     memset(e->s, 0, sizeof e->s);
     memset(e->tdry, 0, sizeof e->tdry);
     memset(e->ln, 0, sizeof e->ln);
+    e->loop_g = 0.f, e->looping = 0;
     for (int k = 0; k <= NMOD; k++) e->ln[k].lim = 1.f, e->ln[k].fresh = 1;
     e->lg_lim_min = 1.f;
     e->fresh = 1;
@@ -468,7 +474,7 @@ static float chain_pass(const Engine *e)
 /* a lane's input: MASTER > IN on it, the meters. in: interleaved stereo, or NULL (silence) */
 static void lane_in(Engine *e, Lane *L, const Patch *p, const float *in, float *il, float *ir, float *l, float *r, int n)
 {
-    float ing = db2lin(clampf(p->in_db, -24.f, 24.f));
+    float ing = db2lin(clampf(p->in_db, -24.f, 24.f)) * (1.f - p->cut);
     if (L->fresh) L->in_g = ing;
     float ig0 = L->in_g, k = 1.f - expf(-(float)n / (0.03f * TFX_SR));
     L->in_g += (ing - L->in_g) * k;
@@ -490,11 +496,11 @@ static void lane_out(Engine *e, Lane *L, const Patch *p, const float *il, const 
                      int lat, const float *xl, const float *xr, float pass0, float pass1, float rd0, float rd1, float *out, int n)
 {
     float outg = db2lin(clampf(p->out_db, -24.f, 24.f));
-    if (L->fresh) L->out_g = outg, L->dry = clampf(p->dry, 0.f, 1.f);
+    if (L->fresh) L->out_g = outg, L->dry = clampf(p->dry, 0.f, 1.f) * (1.f - p->cut);
     L->fresh = 0;
     float og0 = L->out_g, dr0 = L->dry, k = 1.f - expf(-(float)n / (0.03f * TFX_SR));
     L->out_g += (outg - L->out_g) * k;
-    L->dry += (clampf(p->dry, 0.f, 1.f) - L->dry) * k;
+    L->dry += (clampf(p->dry, 0.f, 1.f) * (1.f - p->cut) - L->dry) * k;
     for (int i = 0; i < n; i++) {
         float t = (float)i / (float)n;
         float og = og0 + (L->out_g - og0) * t, dg = dr0 + (L->dry - dr0) * t;
@@ -529,6 +535,46 @@ static void lane_out(Engine *e, Lane *L, const Patch *p, const float *il, const 
     }
 }
 
+/* LOOP, coming back: what the effects made MOD_BLOCK samples ago, onto TONE's input. It is held to a level of its own,
+ * so past the point where the chain would run away it sings on instead */
+static void loop_back(Engine *e, float want, float *l, float *r, int n)
+{
+    float g0 = e->loop_g;
+    e->loop_g += (want - g0) * (1.f - expf(-(float)n / (0.03f * TFX_SR)));
+    if (want <= 0.f && e->loop_g < 1e-4f) { e->loop_g = 0.f, e->looping = 0; return; }
+    if (!e->looping) { /* starting: nothing on its way yet */
+        memset(e->loop, 0, sizeof e->loop);
+        e->loop_hp[0] = e->loop_hp[1] = e->loop_lp[0] = e->loop_lp[1] = e->loop_env = 0.f;
+        e->loop_w = 0, e->looping = 1;
+    }
+    const float hp = onepole_coef(70.f), lp = onepole_coef(7000.f);
+    for (int i = 0; i < n; i++) {
+        unsigned at = (e->loop_w + LOOP_LEN - MOD_BLOCK + (unsigned)i) % LOOP_LEN;
+        float x[2] = {e->loop[0][at], e->loop[1][at]};
+        float pk = fmaxf(fabsf(x[0]), fabsf(x[1]));
+        e->loop_env += (pk - e->loop_env) * (pk > e->loop_env ? 0.02f : 0.0001f);
+        float g = (g0 + (e->loop_g - g0) * (float)i / (float)n) * 1.4f / (1.f + e->loop_env * 2.5f);
+        for (int c = 0; c < 2; c++) {
+            e->loop_lp[c] += (x[c] - e->loop_lp[c]) * lp;
+            e->loop_hp[c] += (e->loop_lp[c] - e->loop_hp[c]) * hp;
+        }
+        l[i] += softclip(e->loop_lp[0] - e->loop_hp[0]) * g;
+        r[i] += softclip(e->loop_lp[1] - e->loop_hp[1]) * g;
+    }
+}
+/* ... and setting off: the effects' sound (SEND: with what came from TONE, x, taken away), none while all three are off */
+static void loop_send(Engine *e, const float *l, const float *r, const float *xl, const float *xr, float pass0, float pass1, int n)
+{
+    if (!e->looping) return;
+    for (int i = 0; i < n; i++) {
+        float on = 1.f - (pass0 + (pass1 - pass0) * (float)i / (float)n);
+        unsigned at = (e->loop_w + (unsigned)i) % LOOP_LEN;
+        e->loop[0][at] = (l[i] - (xl ? xl[i] : 0.f)) * on;
+        e->loop[1][at] = (r[i] - (xr ? xr[i] : 0.f)) * on;
+    }
+    e->loop_w = (e->loop_w + (unsigned)n) % LOOP_LEN;
+}
+
 static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
 {
     float l[MOD_BLOCK], r[MOD_BLOCK], il[MOD_BLOCK], ir[MOD_BLOCK];
@@ -546,6 +592,7 @@ static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
         rd1 = fminf(1.f, rd0 + (float)n / (0.01f * TFX_SR));
     e->rdip = rd1;
     float pass0 = e->fresh ? -1.f : chain_pass(e);
+    if (e->looping || p->loop > 0.f) loop_back(e, clampf(p->loop, 0.f, 1.f), l, r, n);
     slot_block(e, M_TONE, p, l, r, n);
     float xl[MOD_BLOCK], xr[MOD_BLOCK]; /* the signal from TONE: SEND takes it away again at the end */
     memcpy(xl, l, sizeof(float) * n);
@@ -557,6 +604,7 @@ static void block(Engine *e, const Patch *p, const float *in, float *out, int n)
     float pass1 = chain_pass(e);
     if (pass0 < 0.f) pass0 = pass1;
     int send = e->route == ROUTE_SEND;
+    loop_send(e, l, r, send ? xl : NULL, send ? xr : NULL, pass0, pass1, n);
     lane_out(e, L, p, il, ir, l, r, tone_latency(), send ? xl : NULL, send ? xr : NULL, pass0, pass1, rd0, rd1, out, n);
 }
 
