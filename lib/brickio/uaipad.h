@@ -4,9 +4,10 @@
  * The port becomes a class-compliant USB audio (UAC2) and MIDI device for the iPad (docs/ipad.md):
  *
  *   RECORD   the iPad records the app: a copy of the app's main output (the pair it plays, after the effects)
- *            goes to the iPad as a USB input, while the app keeps playing to its own interface
+ *            goes to the iPad as a USB input, while the app keeps playing to its own interface. Or 4 or 8 channels
+ *            (0.9.0, ui_set_channels): the app's outputs from 1, each its own on the iPad
  *   SAMPLE   the app samples the iPad: what the iPad plays to "Brick" comes in as the app's input, in place of
- *            its interface's input pair
+ *            its interface's input pair. Or 4 or 8 channels of it (0.9.0, ui_set_channels), as the app's inputs from 1
  *   MIDI     both ways in either: the port's MIDI is a raw MIDI card ("Brick") that midi.c opens by itself
  *
  * One way at a time: the port's controller driver has a single isochronous endpoint (the kmod's README).
@@ -161,6 +162,25 @@ static UI_FN int ui_rate_for(int app_rate)
     return app_rate == 44100 || app_rate == 48000 || app_rate == 88200 || app_rate == 96000 ? app_rate : 48000;
 }
 
+/* the channels, in RECORD or SAMPLE: 2 (stereo), or 4 or 8, each its own on the iPad (AUM's 1-2, 3-4 ...) */
+static int ui_ch = 2;
+
+/* the bytes a sample can have so that ch channels fit the port's one isochronous packet a millisecond (1024 bytes;
+ * the gadget asks for a frame to spare): 3 (24-bit), 2 (16-bit), 0 they don't fit */
+static UI_FN int ui_fit(int ch, int rate)
+{
+    int fr = (ui_rate_for(rate) + 999) / 1000 + 1;
+    return fr * ch * 3 <= 1024 ? 3 : fr * ch * 2 <= 1024 ? 2 : 0;
+}
+
+/* with the stream stopped, before ui_gadget_up and ui_start: 2, 4 or 8, fewer if the rate has no room. Returns them */
+static UI_FN int ui_set_channels(int ch, int rate)
+{
+    ch = ch >= 8 ? 8 : ch >= 4 ? 4 : 2;
+    while (ch > 2 && !ui_fit(ch, rate)) ch /= 2;
+    return ui_ch = ch;
+}
+
 static UI_FN int ui_gadget_up(int mode, int rate, const char *product, char *note, int n)
 {
     char base[256], g[512], p[640], u[64], v[64];
@@ -188,8 +208,10 @@ static UI_FN int ui_gadget_up(int mode, int rate, const char *product, char *not
         snprintf(p, sizeof p, "%s/configs/c.1/strings", g), mkdir(p, 0755);
     }
     if (!mk) { snprintf(note, (size_t)n, "can't make the gadget (%s)", strerror(errno)); return 0; }
+    /* a version for each mode and channel count, so a host that remembers the device by its identity sees the change */
+    snprintf(v, sizeof v, "0x01%d%d", ui_ch > 2 ? ui_ch : 0, mode == UI_RECORD ? 1 : 2);
     int ok = ui_put(g, "idVendor", "0x1d6b") && ui_put(g, "idProduct", "0x0105") &&
-             ui_put(g, "bcdDevice", mode == UI_RECORD ? "0x0101" : "0x0102") && ui_put(g, "bcdUSB", "0x0200") &&
+             ui_put(g, "bcdDevice", v) && ui_put(g, "bcdUSB", "0x0200") &&
              ui_put(g, "bDeviceClass", "0xEF") && ui_put(g, "bDeviceSubClass", "0x02") && ui_put(g, "bDeviceProtocol", "0x01");
     snprintf(p, sizeof p, "%s/strings/0x409", g);
     ok = ok && (mkdir(p, 0755) == 0 || errno == EEXIST) && ui_put(p, "manufacturer", "TrimUI") &&
@@ -201,14 +223,16 @@ static UI_FN int ui_gadget_up(int mode, int rate, const char *product, char *not
     ok = ok && ui_put(p, "MaxPower", "100") && ui_put(p, "bmAttributes", "0xC0");
     if (!ok) { snprintf(note, (size_t)n, "can't set the gadget up (%s)", strerror(errno)); ui_gadget_down(); return 0; }
 
-    char f[640], r[16];
+    char f[640], r[16], cm[16], cs[16];
+    snprintf(cm, sizeof cm, "%d", (1 << ui_ch) - 1);
+    snprintf(cs, sizeof cs, "%d", ui_fit(ui_ch, rate));
     snprintf(r, sizeof r, "%d", ui_rate_for(rate));
     snprintf(f, sizeof f, "%s/functions/uac2.x", g);
     ok = mkdir(f, 0755) == 0;
     if (ok && mode == UI_RECORD) /* to the iPad (its input): asynchronous, no feedback needed */
-        ok = ui_put(f, "p_chmask", "3") && ui_put(f, "p_srate", r) && ui_put(f, "p_ssize", "3") && ui_put(f, "c_chmask", "0");
+        ok = ui_put(f, "p_chmask", cm) && ui_put(f, "p_srate", r) && ui_put(f, "p_ssize", cs) && ui_put(f, "c_chmask", "0");
     else if (ok) /* from the iPad (its output): adaptive, as no second isochronous endpoint is left for feedback */
-        ok = ui_put(f, "c_chmask", "3") && ui_put(f, "c_srate", r) && ui_put(f, "c_ssize", "3") && ui_put(f, "c_sync", "adaptive") &&
+        ok = ui_put(f, "c_chmask", cm) && ui_put(f, "c_srate", r) && ui_put(f, "c_ssize", cs) && ui_put(f, "c_sync", "adaptive") &&
              ui_put(f, "p_chmask", "0");
     ok = ok && ui_put(f, "p_mute_present", "0") && ui_put(f, "p_volume_present", "0") && ui_put(f, "c_mute_present", "0") &&
          ui_put(f, "c_volume_present", "0");
@@ -222,8 +246,8 @@ static UI_FN int ui_gadget_up(int mode, int rate, const char *product, char *not
     ok = ok && symlink(f, p) == 0;
     if (!ok) { snprintf(note, (size_t)n, "the MIDI function: %s (module not loaded?)", strerror(errno)); ui_gadget_down(); return 0; }
     if (!ui_put(g, "UDC", u)) { snprintf(note, (size_t)n, "the port refused it (%s)", strerror(errno)); ui_gadget_down(); return 0; }
-    snprintf(note, (size_t)n, "the bottom port is a USB audio and MIDI device (%s, %s Hz, on %s)",
-             mode == UI_RECORD ? "the iPad records the app" : "the app samples the iPad", r, u);
+    snprintf(note, (size_t)n, "the bottom port is a USB audio and MIDI device (%s, %d ch, %d-bit, %s Hz, on %s)",
+             mode == UI_RECORD ? "the iPad records the app" : "the app samples the iPad", ui_ch, 8 * ui_fit(ui_ch, rate), r, u);
     return 1;
 }
 
@@ -297,7 +321,8 @@ static UI_FN void *ui_loop(void *arg)
     struct sched_param sp = {.sched_priority = 60};
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); /* (best effort) */
     int mode = atomic_load(&ui_mode_now);
-    float buf[UI_BLOCK * 2];
+    const int ch = ar_channels(&ui_ring);
+    float buf[UI_BLOCK * AR_MAXCH];
     ui_pcm *pcm = NULL;
     while (atomic_load(&ui_run)) {
         if (!pcm) { /* the card comes with the gadget; open it (again, after the port went and came back) */
@@ -306,13 +331,13 @@ static UI_FN void *ui_loop(void *arg)
             snprintf(dev, sizeof dev, "plughw:%d", card);
             /* 0 playback, 1 capture; 1 SND_PCM_NONBLOCK; 14 FLOAT_LE, 3 RW_INTERLEAVED; 40 ms */
             if (card < 0 || UA_.open(&pcm, dev, mode == UI_RECORD ? 0 : 1, 1) < 0) { pcm = NULL; usleep(200000); continue; }
-            if (UA_.set_params(pcm, 14, 3, 2, (unsigned)ui_rate_now, 1, 40000) < 0) { UA_.close(pcm), pcm = NULL; usleep(500000); continue; }
+            if (UA_.set_params(pcm, 14, 3, (unsigned)ch, (unsigned)ui_rate_now, 1, 40000) < 0) { UA_.close(pcm), pcm = NULL; usleep(500000); continue; }
         }
         long r;
         if (mode == UI_RECORD) {
             ar_pull(&ui_ring, buf, UI_BLOCK, atomic_load(&ui_block), ui_now_ns());
             for (int done = 0; done < UI_BLOCK && atomic_load(&ui_run);) {
-                r = UA_.writei(pcm, buf + 2 * done, (unsigned long)(UI_BLOCK - done));
+                r = UA_.writei(pcm, buf + ch * done, (unsigned long)(UI_BLOCK - done));
                 if (r > 0) { done += (int)r; continue; }
                 if (r == -EAGAIN) { usleep(2000); continue; } /* the iPad not taking it (not recording): wait */
                 atomic_fetch_add(&ui_xruns, 1);
@@ -320,7 +345,7 @@ static UI_FN void *ui_loop(void *arg)
             }
         } else {
             r = UA_.readi(pcm, buf, UI_BLOCK);
-            if (r > 0) ar_push(&ui_ring, buf, (int)r, 2, 0, ui_now_ns()), atomic_store(&ui_block, (int)r);
+            if (r > 0) ar_push(&ui_ring, buf, (int)r, ch, ch > 2 ? AR_ALL : 0, ui_now_ns()), atomic_store(&ui_block, (int)r);
             else if (r == -EAGAIN || r == 0) usleep(2000);
             else {
                 atomic_fetch_add(&ui_xruns, 1);
@@ -347,6 +372,7 @@ static UI_FN int ui_start(int mode, int app_rate)
     if (!*ui_root_) usleep(20000); /* (an audio callback that saw the old mode is done with the ring: longer than any) */
     ar_init(&ui_ring);
     ui_ring.rate = ui_rate_now;
+    atomic_store(&ui_ring.ch, ui_ch);
     atomic_store(&ui_block, 256);
     atomic_store(&ui_xruns, 0);
     if (!*ui_root_) {
@@ -360,15 +386,17 @@ static UI_FN int ui_start(int mode, int app_rate)
     return 1;
 }
 
-/* the audio thread: the app's stereo out (RECORD: a copy to the iPad) */
-static inline void ui_out(const float *out, int frames, uint64_t now_ns)
+/* the audio thread: the app's out, src_ch interleaved (RECORD: a copy to the iPad, as many channels as it has) */
+static inline void ui_out_ch(const float *out, int src_ch, int frames, uint64_t now_ns)
 {
     if (atomic_load_explicit(&ui_mode_now, memory_order_acquire) != UI_RECORD) return;
-    ar_push(&ui_ring, out, frames, 2, 0, now_ns);
+    ar_push(&ui_ring, out, frames, src_ch, ar_channels(&ui_ring) > 2 ? AR_ALL : 0, now_ns);
     atomic_store_explicit(&ui_block, frames, memory_order_relaxed);
 }
+static inline void ui_out(const float *out, int frames, uint64_t now_ns) { ui_out_ch(out, 2, frames, now_ns); }
 
-/* the audio thread: the app's stereo in (SAMPLE: replaced by the iPad's); returns the new "have input" */
+/* the audio thread: the app's stereo in (SAMPLE: replaced by the iPad's); returns the new "have input". With 4 or 8
+ * channels, in takes ar_channels(&ui_ring) of them a frame */
 static inline int ui_in(float *in, int frames, uint64_t now_ns, int had)
 {
     if (atomic_load_explicit(&ui_mode_now, memory_order_acquire) != UI_SAMPLE) return had;

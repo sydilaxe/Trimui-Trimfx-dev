@@ -39,3 +39,6 @@ int bla_pull(int port, float *dst, int frames, double *heard);
 /* any thread: sessions open, and with the other side heard from; the first peer's HELLO */
 int bla_sessions(void);
 int bla_peers(BlinkHello *first);
+/* the rate the first peer's sound on a port comes at (0: none yet): bla_pull follows two clocks' drift, it doesn't
+ * convert a rate, so an app takes the sound only when it is its own */
+int bla_rate(int port);

@@ -42,7 +42,7 @@
 #include "uapanel.h"
 #include "padnav.h"
 #include "uaroute.h"
-#include "net.h"
+#include "https.h"
 #include "update.h"
 #include "perflog.h"
 #include "ringleds.h"
@@ -1151,7 +1151,7 @@ static void upd_net_init(void)
     if (upd_net) return;
     char ca[600];
     snprintf(ca, sizeof ca, "%s/cacert.pem", app_dir);
-    net_init(ca);
+    https_init("TrimFX/" TFX_VERSION " (TrimUI Brick)", ca);
     upd_net = 1;
 }
 
@@ -3210,8 +3210,9 @@ int main(int argc, char **argv)
     upd_auto = !shot_path;
 #endif
     if (getenv("TFX_UPDATE")) upd_auto = atoi(getenv("TFX_UPDATE")) != 0;
+    update_setup(&tfx_release); /* (with the check off too: SETUP > UPDATES can ask for one) */
     if (upd_auto) upd_net_init();
-    perf_log("UPDATE", "check %s (%s from %s)", upd_auto ? "on" : "off", update_asset(), UPD_REPO);
+    perf_log("UPDATE", "check %s (%s from %s)", upd_auto ? "on" : "off", update_asset(), tfx_release.repo);
 
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK) < 0) {
@@ -3253,7 +3254,7 @@ int main(int argc, char **argv)
     {
         static char audio_cfg[600];
         snprintf(audio_cfg, sizeof audio_cfg, "%s/audio.txt", app_dir);
-        UaConfig ac = {.app = "TFX", .speaker_guard = 1, .process_mc = process_mc, .log = perf_log, .settings = audio_cfg, .opened = audio_opened};
+        UaConfig ac = {.app = "TFX", .brick_name = "TrimFX", .speaker_guard = 1, .process_mc = process_mc, .log = perf_log, .settings = audio_cfg, .opened = audio_opened};
         ua_start(&ac);
         UaStatus st;
         ua_status(&st);

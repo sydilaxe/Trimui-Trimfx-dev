@@ -39,6 +39,11 @@ typedef struct {
     void (*set_rate)(double rate);      /* clock speed trim, 1.0 = nominal */
     int (*playing)(void);
     void (*set_playing)(int on);
+    /* optional (0 / NULL if left out) */
+    int stay_stopped;                   /* 1: stopped by the leader, stay stopped when it goes (HI5, a sequencer);
+                                         * 0: start again, for an app that always plays (a radio, a drone) */
+    void (*lock)(void);                 /* held around each read of the position and each set of changes, so the sound */
+    void (*unlock)(void);               /* can't move between them. Never held while the network is used */
 } SyncClock;
 
 typedef struct {

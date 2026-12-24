@@ -22,8 +22,19 @@
 
 #include "mclock.h"
 
+/* an app whose engine keeps its own musical clock (Conduit: loops on bars, followed inside its audio block) uses the
+ * wiring here without mclock: the same calls as mclock's, to the app instead. All of them must be there */
 typedef struct {
-    const ClockHost *host;          /* the app (mclock_init) */
+    void (*realtime)(uint8_t b, uint64_t t_us);                                      /* F8 FA FB FC, as they arrive */
+    void (*song_position)(int sixteenths);                                           /* F2 */
+    void (*link_position)(uint64_t t_us, double lead, double bpm, int playing);      /* a leading Brick's sound */
+    int (*step)(uint64_t t_us, uint8_t *out, int max);      /* the clock out: bytes for the ports now (max is 16) */
+    int (*link_step)(uint64_t t_us, uint8_t *out, int max); /* and for the following Bricks alone (linkpos_encode) */
+    int (*sending)(void);                                   /* a clock with START is out: STOP is owed at the end */
+} McioClock;
+
+typedef struct {
+    const ClockHost *host;          /* the app (mclock_init); NULL with own */
     void (*lock)(void);             /* held around every change to the app; NULL: none */
     void (*unlock)(void);
     int midi;                       /* 1: brickio's MIDI ports (the app starts midi_start itself, before or after) */
@@ -31,6 +42,7 @@ typedef struct {
     const char *sysfs;              /* where to look for them (NULL: /sys/bus/usb/devices) */
     int prio;                       /* the clock thread's SCHED_FIFO priority (0: 45) */
     void (*notice)(const char *msg);/* "LINK: A BRICK FOLLOWS THIS ONE", any thread; NULL: none */
+    const McioClock *own;           /* the app's own clock in mclock's place; NULL: mclock */
 } McioConfig;
 
 /* mclock_init with the host, and the hooks on the MIDI reader; no thread yet. Enough for tests: feed it with
