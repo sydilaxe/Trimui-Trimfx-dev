@@ -23,12 +23,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: The README shows the source's version
+      - name: The version is the README's and the release tag's
         run: |
           # README's "Latest release" line and the version in the source move together
           v=$(make -s version)
           grep -qF "**Latest release:** [v$v](../../releases/tag/v$v)" README.md ||
             { echo "::error::README.md's Latest release line isn't v$v, the version in the source"; exit 1; }
+          # a release's tag must be that version: set both before tagging. Between releases the source is never
+          # behind the newest tag (it may be ahead, ready for the next one)
+          t=$(printf '%s' "$RELEASE_TAG" | tr -d '[:space:]'); t=${t#[vV]}
+          if [ -n "$t" ]; then
+            [ "$t" = "$v" ] ||
+              { echo "::error::the release tag is v$t but the source is v$v: set TFX_VERSION (src/main.c, src/update.h) and README.md's Latest release line to $t, then release again"; exit 1; }
+          else
+            tags=$(git ls-remote --tags --refs origin)
+            n=$(printf '%s\n' "$tags" | sed -n 's|.*refs/tags/v\([0-9][0-9.]*\)$|\1|p' | sort -V | tail -n 1)
+            [ "$(printf '%s\n%s\n' "$n" "$v" | sort -V | tail -n 1)" = "$v" ] ||
+              { echo "::error::v$n is released but the source is still v$v: set TFX_VERSION (src/main.c, src/update.h) and README.md's Latest release line to $n"; exit 1; }
+          fi
       - name: Build
         run: |
           pip install ziglang==0.14.1
