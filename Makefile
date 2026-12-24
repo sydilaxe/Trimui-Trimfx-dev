@@ -26,8 +26,8 @@ BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/
             lib/brickio/mclock.c lib/brickio/mclockio.c lib/brickio/mcbeat.c lib/brickio/aclock.c \
             lib/brickio/linkpos.c lib/brickio/link.c lib/brickio/uaroute.c lib/brickio/wavrec.c \
             lib/brickio/blink.c lib/brickio/blinkio.c lib/brickio/blinkauto.c lib/brickio/perflog.c \
-            lib/brickio/https.c lib/brickio/appupdate.c lib/brickio/namepop.c
-SRC      := src/main.c $(DSP) src/preset.c src/undo.c src/brick_input.c src/ringleds.c src/gfx.c src/update.c $(BRICKIO)
+            lib/brickio/https.c lib/brickio/appupdate.c lib/brickio/namepop.c lib/brickio/undo.c
+SRC      := src/main.c $(DSP) src/preset.c src/brick_input.c src/ringleds.c src/gfx.c src/update.c $(BRICKIO)
 HDR      := $(wildcard src/*.h src/master/*.h lib/brickio/*.h)
 CFLAGS   ?= -O2
 CFLAGS   += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-format-truncation \
