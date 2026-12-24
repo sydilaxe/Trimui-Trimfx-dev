@@ -12,7 +12,7 @@ USB in -> TONE -> MOD -> DELAY -> REVERB -> USB out
                                      reverse...)
 ```
 
-**Latest release:** [v0.7.0](../../releases/tag/v0.7.0) · [all releases](../../releases).
+**Latest release:** [v0.8.0](../../releases/tag/v0.8.0) · [all releases](../../releases).
 Each release has this manual as a PDF, `TrimFX-manual.pdf`.
 
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)

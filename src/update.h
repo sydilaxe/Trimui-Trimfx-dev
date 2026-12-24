@@ -5,6 +5,6 @@
 #include "appupdate.h"
 
 #ifndef TFX_VERSION
-#define TFX_VERSION "0.7.0"
+#define TFX_VERSION "0.8.0"
 #endif
 extern const UpdateApp tfx_release;
