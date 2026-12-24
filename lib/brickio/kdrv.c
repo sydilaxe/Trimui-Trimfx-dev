@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -193,6 +194,19 @@ static int move_all(const char *from, const char *to)
     return moved;
 }
 
+/* transfers the newer driver never got back from the host controller. Unbinding the interface waits for them in the
+ * kernel, for good: the app would freeze as it ends */
+static int stuck(void)
+{
+    char p[256], l[32];
+    snprintf(p, sizeof p, "%s/sys/module/snd_usb_audio_bk/parameters/stuck_urbs", root);
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    if (!fgets(l, sizeof l, f)) l[0] = 0;
+    fclose(f);
+    return atoi(l) > 0;
+}
+
 int kd_take(void)
 {
     if (!kd_loaded()) return -1;
@@ -202,6 +216,10 @@ int kd_take(void)
 int kd_give_back(void)
 {
     if (!kd_loaded()) return -1;
+    if (stuck()) {
+        snprintf(note, sizeof note, "left on the newer driver: a USB transfer never came back. Restart the Brick to use the interface again");
+        return -1;
+    }
     return move_all(NEW, OLD);
 }
 
