@@ -46,6 +46,8 @@
 #include "update.h"
 #include "perflog.h"
 #include "ringleds.h"
+#include "undo.h"
+#include "wavrec.h"
 
 #ifndef TFX_VERSION
 #define TFX_VERSION "0.7.0"
@@ -199,6 +201,7 @@ static void process_mc(const float *in, int in_ch, float *out, int out_ch, int f
         s16[i] = (int16_t)((v > 1.f ? 1.f : v < -1.f ? -1.f : v) * 32767.f);
     }
     ringleds_audio(s16, frames);
+    wr_push(s16, frames, 48000, 0., 0.);
     perf_audio_output(s16, frames);
     perf_audio_end(t0);
 }
@@ -319,6 +322,7 @@ static int ret_col = COL_VERB;  /* the pedal MASTER was entered from: <- and F2 
 _Static_assert((int)BI_UP == (int)PN_UP && (int)BI_A == (int)PN_A && (int)BI_L2 == (int)PN_L2 &&
                    (int)BI_START == (int)PN_START && (int)BI_MENU == (int)PN_COUNT, "TrimFX's buttons are padnav's, in its order");
 static PadNav nav;
+static void nav_init(void) { pn_init(&nav), nav.tap_mods = PN_BIT(PN_L2) | PN_BIT(PN_R2); } /* (START saves, on its press) */
 #define fine_now pn_held(&nav, PN_L2) /* L2 held: X / B turn in fine steps */
 static char toast_msg[96];
 static Uint32 toast_until;
@@ -345,6 +349,145 @@ static void toast(const char *fmt, ...)
 }
 
 static void changed(void) { dirty = 1; last_change = SDL_GetTicks(); }
+
+/* ---------------------------------------------------------------- UNDO, and A / B */
+/* The whole board, both sides of A / B, as undo.h takes it. FREEZE and HOLD aren't in it: they are played.
+ * A / B: two boards to go between (R2 + Y). B starts as a copy of A; the side not on is kept in cmp */
+static Preset cmp;
+static int cmp_on, cmp_side, cmp_slot; /* the side now, 0 A 1 B; the other's preset slot */
+typedef struct {
+    Preset now, cmp;
+    int cmp_on, cmp_side;
+    int slot, cmp_slot; /* (last: choosing a slot, with nothing loaded, is no change) */
+} Board;
+
+static void board_get(Board *b)
+{
+    memset(b, 0, sizeof *b);
+    gather(&b->now);
+    b->now.patch.freeze_dly = b->now.patch.freeze_verb = 0;
+    b->cmp = cmp, b->cmp_on = cmp_on, b->cmp_side = cmp_side;
+    b->slot = preset_slot, b->cmp_slot = cmp_slot;
+}
+static void adopt_playing(const Preset *p) /* ... with what is frozen left so */
+{
+    int fd = base.freeze_dly, fv = base.freeze_verb;
+    adopt(p);
+    base.freeze_dly = fd, base.freeze_verb = fv;
+}
+static void board_set(const Board *b)
+{
+    adopt_playing(&b->now);
+    cmp = b->cmp, cmp_on = b->cmp_on, cmp_side = b->cmp_side;
+    preset_slot = b->slot, cmp_slot = b->cmp_slot;
+}
+
+/* round whatever may change the board by hand: keep, then note */
+static Board kept;
+static void undo_keep(void) { board_get(&kept); }
+static void undo_now(int key)
+{
+    static Board b;
+    board_get(&b);
+    if (!memcmp(&kept, &b, offsetof(Board, slot))) b = kept;
+    undo_note(&kept, &b, key, SDL_GetTicks());
+}
+
+/* what went from a to b, in a few words with b's value */
+static void change_name(const Board *a, const Board *b, char *o, int n)
+{
+    const Preset *x = &a->now, *y = &b->now;
+    const Patch *p = &x->patch, *q = &y->patch;
+    int k = 0;
+    snprintf(o, n, "%s", y->name);
+    if (a->cmp_side != b->cmp_side) { snprintf(o, n, "ON %c  %s", 'A' + b->cmp_side, y->name); return; }
+    if (memcmp(x->name, y->name, sizeof x->name)) return;
+    for (int m = 0; m < NMOD; m++) {
+        const ModInfo *mi = eng_info(m);
+        const ModState *s = &p->m[m], *t = &q->m[m];
+        char v[48];
+        if (s->algo != t->algo) k++, snprintf(o, n, "%s: %s", mi->name, mi->algo[t->algo]);
+        if (s->bypass != t->bypass) k++, snprintf(o, n, "%s %s", mi->name, t->bypass ? "BYPASSED" : "ON");
+        if (s->mix != t->mix) k++, snprintf(o, n, "%s LEVEL  %.0f%%", mi->name, t->mix * 100.f);
+        for (int g = 0; g < mi->nalgo; g++)
+            for (int i = 0; i < NPARAM; i++) {
+                if (s->p[g][i] == t->p[g][i]) continue;
+                mi->fmt(g, i, t->p[g][i], q, v, sizeof v);
+                k++, snprintf(o, n, "%s %s  %s", mi->name, mi->pname[g][i], v);
+            }
+    }
+    if (p->in_db != q->in_db) k++, snprintf(o, n, "IN %+.1f dB", q->in_db);
+    if (p->out_db != q->out_db) k++, snprintf(o, n, "OUT %+.1f dB", q->out_db);
+    if (p->dry != q->dry) k++, snprintf(o, n, "DRY %.0f%%", q->dry * 100.f);
+    if (p->bpm != q->bpm) k++, snprintf(o, n, "TEMPO %.1f BPM", q->bpm);
+    if (p->order != q->order) k++, snprintf(o, n, "ORDER %s", eng_order_name(q->order));
+    if (p->route != q->route) k++, snprintf(o, n, "ROUTE %s", eng_route_name(q->route));
+    if (memcmp(x->matrix, y->matrix, sizeof x->matrix) || x->stick_matrix != y->stick_matrix || x->stick_latch != y->stick_latch) k++, snprintf(o, n, "STICKS");
+    if (memcmp(x->mo, y->mo, sizeof x->mo) || x->morph_to != y->morph_to) k++, snprintf(o, n, "MOTION");
+    if (x->morph != y->morph) k++, snprintf(o, n, "MORPH %.0f%%", y->morph * 100.f);
+    if (!k) snprintf(o, n, "THE COPY TO %c", 'B' - b->cmp_side);
+    else if (k > 1) snprintf(o, n, "%d SETTINGS", k);
+}
+
+static void undo_go(int dir)
+{
+    static Board was, b;
+    char s[80];
+    board_get(&was);
+    b = was;
+    if (!undo_step(dir, &b)) { toast(dir < 0 ? "NOTHING TO UNDO" : "NOTHING TO REDO"); return; }
+    board_set(&b);
+    change_name(&was, &b, s, sizeof s);
+    toast("%s: %s", dir < 0 ? "UNDONE" : "REDONE", s);
+    changed();
+}
+
+/* over to the other side; the first time, a B is made of the board as it is */
+static void cmp_flip(void)
+{
+    static Preset now;
+    gather(&now);
+    now.patch.freeze_dly = now.patch.freeze_verb = 0;
+    int slot = preset_slot, fresh = !cmp_on;
+    if (fresh) cmp = now, cmp_slot = slot, cmp_on = 1;
+    adopt_playing(&cmp);
+    preset_slot = cmp_slot;
+    cmp = now, cmp_slot = slot;
+    cmp_side ^= 1;
+    if (fresh) toast("B: A COPY OF A TO CHANGE   R2 + Y: BACK");
+    else toast("%c  %s", 'A' + cmp_side, patch_name);
+    changed();
+}
+/* the other side made the same as this one */
+static void cmp_copy(void)
+{
+    gather(&cmp);
+    cmp.patch.freeze_dly = cmp.patch.freeze_verb = 0;
+    cmp_slot = preset_slot, cmp_on = 1;
+    toast("%c COPIED TO %c", 'A' + cmp_side, 'B' - cmp_side);
+}
+
+/* ---------------------------------------------------------------- RECORDING (brickio's wavrec): what goes out, to rec/ */
+static void rec_said(void) /* one that has just ended: what came of it */
+{
+    char m[600];
+    if (!wr_poll(m, sizeof m)) return;
+    perf_log("RECORD", "%s", m);
+    size_t l = strlen(app_dir);
+    char *p = l ? strstr(m, app_dir) : NULL; /* the folder's own path left out: rec/TrimFX_001.wav */
+    if (p && p[l] == '/') memmove(p, p + l + 1, strlen(p + l + 1) + 1);
+    toast("%s", m);
+}
+static void rec_toggle(void)
+{
+    char dir[600];
+    rec_said();
+    if (wr_state() == WR_ENDING) { toast("STILL WRITING THE LAST RECORDING"); return; }
+    if (wr_state() != WR_OFF) { wr_stop(); return; }
+    snprintf(dir, sizeof dir, "%s/rec", app_dir);
+    if (wr_start(dir, "TrimFX", 0.)) toast("RECORDING   R2 + START ENDS IT");
+    else toast("CAN'T RECORD: %s", strerror(errno));
+}
 
 /* the stick axes now (HOLD keeps them where they were caught) */
 static void axes(float a[NAX])
@@ -374,12 +517,17 @@ static void nudge(Sound *s, Target t, float d)
     if (a) *a = clampf(*a + d, 0.f, 1.f), *b = clampf(*b + d, 0.f, 1.f);
 }
 
+/* the controls whose changes go on as one (undo_note's key); 0: each press by itself */
+enum { UK_TURN = 1, UK_ROW, UK_TAP, UK_STICKS, UK_MIDI };
 /* sound = the board, moved by the sticks (SPRING: an offset while held; LATCH: the setting itself is dragged) */
 static void build_live(float dt)
 {
     float a[NAX];
     axes(a);
     int drag = stick_latch && !hold_on;
+    int dragging = 0;
+    for (int ax = 0; ax < NAX; ax++) dragging |= drag && fabsf(a[ax]) >= 0.02f;
+    if (dragging) undo_keep();
     if (!drag) sound.a = base, sound.b = board_b, sound.morph = morph_at;
     for (int ax = 0; ax < NAX; ax++) {
         if (drag && fabsf(a[ax]) < 0.02f) continue;
@@ -395,6 +543,7 @@ static void build_live(float dt)
         }
         if (drag) changed();
     }
+    if (dragging) undo_now(UK_STICKS);
     if (drag) sound.a = base, sound.b = board_b, sound.morph = morph_at;
     sound.has_b = morph_to >= 0;
     memcpy(sound.mo, mo, sizeof mo);
@@ -1094,7 +1243,21 @@ static int pop_button(BiButton b)
     return 1;
 }
 
-static void button(BiButton b, int down)
+/* R2 held: UNDO / REDO on L1 / R1, as in HI5, A / B on Y and A, and the recorder on START */
+static int combo(BiButton b)
+{
+    if (!held[BI_R2]) return 0;
+    switch (b) {
+    case BI_L1: undo_go(-1); return 1;
+    case BI_R1: undo_go(1); return 1;
+    case BI_Y: cmp_flip(); return 1;
+    case BI_A: cmp_copy(); return 1;
+    case BI_START: rec_toggle(); return 1;
+    default: return 0;
+    }
+}
+
+static void button_act(BiButton b, int down)
 {
     /* MENU: held, brickio's audio pop-up; a tap quits (or closes the update prompt), as it is let go */
     if (b == BI_MENU) {
@@ -1111,13 +1274,13 @@ static void button(BiButton b, int down)
     held[b] = down;
     PnAction pa;
     int tap = (int)b < PN_COUNT && pn_button(&nav, (int)b, down, SDL_GetTicks(), &pa) && pa.kind == PN_TAP;
-    if (b == BI_L2 && !down) { /* L2 alone: the algorithm back; L2 with another button: it was FINE */
-        if (tap) algo_step(focus_mod, -1);
+    if (!down) { /* L2 / R2 alone: the algorithm back / on; with another button they were FINE and combo's */
+        if (tap && !uap_is_open() && !upd_open && !(midi_learn && !overlay)) algo_step(focus_mod, b == BI_R2 ? 1 : -1);
         return;
     }
-    if (!down) return;
     if (pop_button(b)) return;
     if (upd_open) { update_button(b); return; }
+    if (combo(b)) return;
     if (b == BI_SELECT) { sel_down_at = SDL_GetTicks(); sel_long = 0; }
     if (b != BI_A) init_armed = 0;
     if (midi_learn && !overlay) {
@@ -1167,8 +1330,7 @@ static void button(BiButton b, int down)
         overlay = OV_NONE;
         set_col(col < COL_MASTER ? COL_MASTER : ret_col);
         break;
-    case BI_L2: break; /* the step back is on release, if L2 was tapped alone */
-    case BI_R2: algo_step(focus_mod, 1); break;
+    case BI_L2: case BI_R2: break; /* the algorithm's step is on release, if tapped alone */
     case BI_A: press_a(); break;
     case BI_B: case BI_X:
         if (overlay) { if (b == BI_B) overlay = OV_NONE; break; }
@@ -1182,6 +1344,16 @@ static void button(BiButton b, int down)
     case BI_HOME: overlay = overlay ? OV_NONE : OV_SETUP; break;
     default: break;
     }
+}
+
+/* a button, and what it changed kept for UNDO: a knob's turning as one change, every other press by itself */
+static void button(BiButton b, int down)
+{
+    if ((!down && b != BI_L2 && b != BI_R2) || (held[BI_R2] && (b == BI_L1 || b == BI_R1))) { button_act(b, down); return; }
+    int one = col == COL_MASTER && !overlay && (sel[col] == MR_SLOT || sel[col] == MR_TOGS);
+    undo_keep();
+    button_act(b, down);
+    undo_now((b == BI_X || b == BI_B) && !one ? UK_TURN : b == BI_LEFT || b == BI_RIGHT ? UK_ROW : b == BI_SELECT ? UK_TAP : 0);
 }
 
 /* ---------------------------------------------------------------- MIDI */
@@ -1419,7 +1591,7 @@ static void learn_now(const MidiMap *t, char *o, int n)
     if (!k) snprintf(o, n, "NOT MAPPED");
 }
 
-static void midi_event(const MidiEv *e)
+static void midi_act(const MidiEv *e)
 {
     if (e->type == MIDI_PROGRAM && !midi_learn) { /* a program change: its slot, 1-16 (any channel; 17 is 1 again) */
         midi_seen = 1, midi_flash = SDL_GetTicks() + 120;
@@ -1458,6 +1630,14 @@ static void midi_event(const MidiEv *e)
     }
 }
 
+static void midi_event(const MidiEv *e)
+{
+    if (e->type != MIDI_PROGRAM && e->type != MIDI_CC && e->type != MIDI_NOTE) return;
+    undo_keep();
+    midi_act(e);
+    undo_now(e->type == MIDI_PROGRAM ? 0 : UK_MIDI + (e->note << 12 | e->ch << 8 | (e->num & 127)));
+}
+
 static void repeats(void)
 {
     Uint32 now = SDL_GetTicks();
@@ -1475,8 +1655,11 @@ static void repeats(void)
             if (overlay) move_row(b == BI_UP ? -1 : 1);
             else if (b == BI_UP || b == BI_DOWN) board_move(0, b == BI_UP ? -1 : 1);
             else board_move(b == BI_LEFT ? -1 : 1, 0);
-        } else if (!(col == COL_MASTER && !overlay && (sel[col] == MR_SLOT || sel[col] == MR_TOGS)))
+        } else if (!(col == COL_MASTER && !overlay && (sel[col] == MR_SLOT || sel[col] == MR_TOGS))) {
+            undo_keep();
             adjust(b == BI_LEFT || b == BI_B ? -1 : 1, r[i].speed == PN_COARSE || (overlay && r[i].repeat > 12));
+            undo_now(b == BI_X || b == BI_B ? UK_TURN : UK_ROW);
+        }
     }
 }
 
@@ -2093,10 +2276,28 @@ static void draw_top(void)
     /* the Brick Pro's top bar, as lit now */
     gfx_fill(326, 5, 8 * 18 + 12, 26, 0x14161a);
     for (int k = 0; k < 8; k++) screen_led(338 + k * 18, 18, 5.f, led_meter ? 0 : led_bar[k]);
+    /* beside it: the recorder's light and time (blinking till sound comes), which of A / B is on, the MIDI controller */
+    int mx = 494, rec = wr_state();
+    if (rec == WR_ON || rec == WR_ARMED) {
+        snprintf(b, sizeof b, "%d:%02d", wr_seconds() / 60, wr_seconds() % 60);
+        int rw = gfx_text_w(b, FONT_SMALL) + 40;
+        gfx_fill(mx, 5, rw, 26, 0x14161a);
+        gfx_disc((float)mx + 16, 18, 6.f, rec == WR_ON || SDL_GetTicks() / 250 % 2 ? 0xff2b1a : 0x3a1a18);
+        gfx_text(mx + 30, 7, b, 0xf2f2f2, FONT_SMALL);
+        mx += rw + 6;
+    }
+    if (cmp_on) {
+        gfx_fill(mx, 5, 52, 26, 0x14161a);
+        for (int k = 0; k < 2; k++) {
+            if (k == cmp_side) gfx_fill(mx + 3 + k * 23, 8, 23, 20, ACCENT);
+            text_c(mx + 15 + k * 23, 7, k ? "B" : "A", k == cmp_side ? 0x14161a : C_DIM, FONT_SMALL);
+        }
+        mx += 58;
+    }
     if (midi_count() || midi_learn) {
         snprintf(b, sizeof b, "%s %s", midi_learn ? "LEARN" : "MIDI", midi_count() ? midi_name() : "-");
-        fit(b, 220);
-        int mw = gfx_text_w(b, FONT_SMALL) + 20, mx = 494;
+        fit(b, 714 - mx);
+        int mw = gfx_text_w(b, FONT_SMALL) + 20;
         gfx_fill(mx, 5, mw, 26, midi_learn ? ACCENT : 0x14161a);
         gfx_text(mx + 10, 7, b, midi_learn ? 0x14161a : SDL_GetTicks() < midi_flash ? ACCENT : 0xf2f2f2, FONT_SMALL);
     }
@@ -2633,6 +2834,13 @@ static void tour(const char *path)
         shot(path, S[i].tag);
     }
     overlay = OV_NONE;
+    /* A / B: on B */
+    set_col(COL_DELAY), sel[col] = R_K2;
+    cmp_flip();
+    build_live(0.f);
+    draw();
+    shot(path, "board_ab");
+    cmp_on = cmp_side = 0, toast_until = 0;
     /* ROUTING on a 6-channel interface: PER EFFECT (each pedal metering), then a custom routing on its page */
     uar_fill_pairs(&routing, NMOD);
     mc_tour_ch = 6;
@@ -2774,10 +2982,92 @@ static void nav_files(void)
     adopt(&was);
 }
 
+static int board_same(const Board *b)
+{
+    static Board n;
+    board_get(&n);
+    return !memcmp(b, &n, offsetof(Board, slot));
+}
+/* R2 + L1 / R1, Y, A, START: undo, A / B, the recorder */
+static void nav_combo(BiButton b) { button(BI_R2, 1), nav_tap(b), button(BI_R2, 0); }
+static void nav_undo(void)
+{
+    static Board a, b;
+    adopt_factory(0), undo_reset(), cmp_on = cmp_side = 0;
+    overlay = OV_NONE, set_col(COL_DELAY), sel[COL_DELAY] = R_K2;
+    int algo = base.m[M_DELAY].algo;
+    board_get(&a);
+    nav_combo(BI_L1); nav_check("UNDO with nothing to undo says so", strstr(toast_msg, "NOTHING TO UNDO") && board_same(&a));
+    for (int i = 0; i < 5; i++) nav_tap(BI_B);
+    board_get(&b);
+    nav_combo(BI_L1); nav_check("five turns of a knob undone as one, and named", board_same(&a) && strstr(toast_msg, "UNDONE: DELAY FEEDBACK"));
+    nav_check("... R2 was no algorithm step, L1 no page", base.m[M_DELAY].algo == algo && col == COL_DELAY);
+    nav_combo(BI_R1); nav_check("REDO", board_same(&b));
+    nav_combo(BI_R1); nav_check("... no further", board_same(&b) && strstr(toast_msg, "NOTHING TO REDO"));
+    nav_tap(BI_A); nav_tap(BI_A); nav_tap(BI_A);
+    nav_combo(BI_L1); nav_combo(BI_L1); nav_check("the footswitch: a press at a time", base.m[M_DELAY].bypass == !b.now.patch.m[M_DELAY].bypass);
+    nav_combo(BI_L1); nav_check("... to where it was", board_same(&b));
+    nav_tap(BI_R2); nav_combo(BI_R1); nav_check("a new change ends REDO", strstr(toast_msg, "NOTHING TO REDO") && base.m[M_DELAY].algo != algo);
+    nav_combo(BI_L1);
+    set_col(COL_MASTER), sel[col] = MR_SLOT;
+    nav_tap(BI_L3);
+    int slot = preset_slot;
+    nav_tap(BI_X); nav_check("a preset loaded", preset_slot != slot && !board_same(&b));
+    base.freeze_dly = 1;
+    nav_combo(BI_L1); nav_check("... undone whole, its slot too, the freeze as it is", board_same(&b) && preset_slot == slot && base.freeze_dly);
+    base.freeze_dly = 0;
+    for (int v = 0; v < 100; v += 9) midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 1, .val = v});
+    nav_check("a MIDI wheel moves the morph", morph_at > 0.5f);
+    nav_combo(BI_L1); nav_check("... undone as one", board_same(&b));
+    stick_latch = 1, sx[0] = 1.f;
+    board_get(&b);
+    for (int i = 0; i < 20; i++) build_live(0.02f);
+    sx[0] = 0.f, build_live(0.02f);
+    nav_check("a stick drags a knob (LATCH)", !board_same(&b));
+    nav_combo(BI_L1); nav_check("... undone as one", board_same(&b));
+    stick_latch = 0;
+    set_col(COL_DELAY), sel[COL_DELAY] = R_K2;
+    for (int i = 0; i < 40; i++) nav_tap(BI_A);
+    int n = 0;
+    static Board u;
+    for (board_get(&u); undo_step(-1, &u); n++) { }
+    nav_check("32 changes kept", n == 32);
+    undo_reset();
+
+    board_get(&a);
+    int held_was = hold_on;
+    nav_combo(BI_Y); nav_check("R2 + Y: B, a copy of A (and no HOLD)", cmp_on && cmp_side == 1 && !memcmp(&cmp, &a.now, sizeof cmp) && hold_on == held_was);
+    nav_tap(BI_X); nav_tap(BI_A);
+    board_get(&b);
+    nav_combo(BI_Y); nav_check("... again: A as it was", cmp_side == 0 && !memcmp(&base.m, &a.now.patch.m, sizeof base.m));
+    nav_combo(BI_Y); nav_check("... again: B with its changes", board_same(&b));
+    nav_combo(BI_L1); nav_combo(BI_L1); nav_combo(BI_L1); nav_combo(BI_L1); nav_combo(BI_L1);
+    nav_check("UNDO goes back through the flips to A alone", !cmp_on && board_same(&a));
+    for (int i = 0; i < 5; i++) nav_combo(BI_R1);
+    nav_check("REDO comes all the way back", board_same(&b));
+    nav_combo(BI_A); nav_combo(BI_Y); nav_check("R2 + A: A made the same as B", cmp_side == 0 && !memcmp(&base.m, &b.now.patch.m, sizeof base.m));
+    cmp_on = cmp_side = 0, undo_reset();
+
+    static int16_t pcm[2 * 480];
+    char path[700];
+    struct stat st;
+    for (int i = 1; i < 4; i++) snprintf(path, sizeof path, "%s/rec/TrimFX_%03d.wav", app_dir, i), unlink(path);
+    snprintf(path, sizeof path, "%s/presets/slot%02d.txt", app_dir, preset_slot + 1);
+    int had = access(path, F_OK);
+    nav_combo(BI_START);
+    nav_check("R2 + START: records, and saves no preset", wr_state() == WR_ARMED && access(path, F_OK) == had);
+    for (int i = 0; i < 100; i++) wr_push(pcm, 480, 48000, 0., 0.);
+    nav_check("... counts the seconds", wr_state() == WR_ON && wr_seconds() == 1);
+    nav_combo(BI_START);
+    for (int i = 0; i < 300 && wr_state() != WR_OFF; i++) SDL_Delay(10), rec_said();
+    snprintf(path, sizeof path, "%s/rec/TrimFX_001.wav", app_dir);
+    nav_check("... again: the file whole, and named", stat(path, &st) == 0 && st.st_size == 44 + 100 * 480 * 4 && strstr(toast_msg, "SAVED rec/TrimFX_001.wav"));
+    unlink(path);
+}
+
 static int nav_test(void)
 {
-    pn_init(&nav);
-    nav.tap_mods = PN_BIT(PN_L2); /* START saves, on its press */
+    nav_init();
     patch_default(&base);
     overlay = OV_NONE;
     set_col(COL_TONE);
@@ -2859,6 +3149,7 @@ static int nav_test(void)
     nav_check("a program change: its slot", preset_slot == 1);
     nav_tap(BI_B); nav_check("B closes MOTION", overlay == OV_NONE);
     preset_slot = 0;
+    nav_undo();
     adopt_factory(0);
     nav_files();
     printf("%s\n", nav_fails ? "NAVTEST FAILED" : "NAVTEST PASSED");
@@ -2868,8 +3159,7 @@ static int nav_test(void)
 int main(int argc, char **argv)
 {
     (void)argc;
-    pn_init(&nav);
-    nav.tap_mods = PN_BIT(PN_L2); /* START saves, on its press */
+    nav_init();
     /* the app's folder: where the binary is (presets and state live there) */
     {
         char exe[512];
@@ -2910,6 +3200,7 @@ int main(int argc, char **argv)
         if (!shot_path && preset_read(sp, &p) == 0) adopt(&p);
         else adopt_factory(0);
     }
+    if (!undo_init(sizeof(Board), 32)) perf_log("START", "no memory for UNDO");
     build_live(0.f);
     publish(&sound);
     midimap_load();
@@ -3043,6 +3334,7 @@ int main(int argc, char **argv)
             atomic_store(&mc_in_pair, ast.in_pair), atomic_store(&mc_out_pair, ast.out_pair); /* (CHAIN's pairs) */
         }
         repeats();
+        rec_said();
         update_watch(t0);
         build_live(dt);
         publish(&sound);
@@ -3086,6 +3378,7 @@ int main(int argc, char **argv)
 
     save_state();
     ua_stop();
+    wr_close();
     ringleds_close();
     mcio_stop();
     midi_close();

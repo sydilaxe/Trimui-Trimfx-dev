@@ -123,7 +123,10 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro; L1 / R1 go from on
 | L1 / R1 | Previous / next pedal (then MASTER), staying on the same knob. In an overlay: switch between SETUP, STICKS and MOTION, or the box on DEEP |
 | B (in an overlay) | Close it. In the overlays ↑↓ choose a row and ←→ change it |
 | Y | HOLD the sticks |
-| L2 / R2 | L2 tapped on its own: the previous algorithm of the pedal (as L2 is let go). R2: the next one |
+| L2 / R2 | Tapped on its own: the previous / next algorithm of the pedal, as it is let go |
+| R2 + L1 / R2 + R1 | **Undo / redo** the last 32 changes (see [Undo and A/B](#undo-and-ab)) |
+| R2 + Y | **A/B**: over to the other board, and back. R2 + A makes the other the same as this one |
+| R2 + START | **Record** what goes out to the card, and end it (see [Recording](#recording)) |
 | L3 / R3 | FREEZE the delay / the reverb |
 | SELECT | Tap tempo (RHYTHM, STUTTER). Hold for a second: MIDI LEARN on / off |
 | START | Save to the current preset slot |
@@ -132,6 +135,23 @@ from MASTER > SETUP or STICKS, or with HOME on the Brick Pro; L1 / R1 go from on
 | Hold MENU | The audio pop-up: devices, buffer, latency test, audio mode, driver (see [Crackles, levels and the log](#crackles-levels-and-the-log)) |
 
 ![The STICKS overlay: the matrix and the sticks](docs/screen-sticks.png)
+
+## Undo and A/B
+
+**R2 + L1** takes back the last change to the board, **R2 + R1** makes it again, and the screen says which it was. A
+preset loaded over your work, a knob turned too far, a footswitch, a stick's drag (LATCH), a move of a MIDI knob: 32 of them,
+kept until you quit. Turning one knob counts as one change until you pause or move on. FREEZE and HOLD are
+played, so undo leaves them alone.
+
+**R2 + Y** keeps two boards to compare. The first time, B starts as a copy of A: change it, then R2 + Y goes to and fro. The top of
+the screen shows which one is on. Each has its own preset slot, so loading a preset on B compares two presets. START saves the one you are
+on. **R2 + A** makes the other board the same as this one. The other board isn't kept when you quit.
+
+## Recording
+
+**R2 + START** records what goes out, dry signal and all, to `rec/TrimFX_001.wav` and on, in TrimFX's folder: 16-bit
+stereo at 48 kHz, nothing ever written over. The top of the screen shows a red light and the time. **R2 + START** again ends
+it and names the file; quitting ends it too. A battery that runs out costs the last few seconds, not the file, and an update leaves the folder alone.
 
 ## The lights (Brick Pro)
 

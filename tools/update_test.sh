@@ -26,6 +26,7 @@ echo theirs > "$R/midimap.txt"
 echo theirs > "$R/routing.txt"
 echo theirs > "$R/midiclock.txt"
 echo theirs > "$R/presets/slot01.txt"
+mkdir -p "$R/rec" && echo theirs > "$R/rec/TrimFX_001.wav"
 Z=TrimFX-mustardos.muxapp
 (cd $T/rel && zip -qr $Z "TrimFX")
 
@@ -42,6 +43,7 @@ echo mine > $A/midimap.txt
 echo mine > $A/routing.txt
 echo mine > $A/midiclock.txt
 echo mine > $A/presets/slot01.txt
+mkdir -p $A/rec && echo mine > $A/rec/TrimFX_001.wav
 echo mine > $A/presets/slot16.txt
 echo mine > $A/log.txt
 cp "$R/README.md" $A/
@@ -90,7 +92,7 @@ cmp -s $A/mux_launch.sh "$R/mux_launch.sh" || fail "mux_launch.sh wasn't replace
 test -x $A/mux_launch.sh || fail "mux_launch.sh isn't executable"
 cmp -s $A/presets/README.txt "$R/presets/README.txt" || fail "presets/README.txt wasn't replaced"
 cmp -s $A/glyph/trimfx.svg "$R/glyph/trimfx.svg" || fail "the glyph's folder wasn't made"
-for f in state.txt midimap.txt routing.txt midiclock.txt presets/slot01.txt presets/slot16.txt log.txt; do
+for f in state.txt midimap.txt routing.txt midiclock.txt presets/slot01.txt presets/slot16.txt rec/TrimFX_001.wav log.txt; do
     test "$(cat $A/$f)" = mine || fail "the user's $f was overwritten"
 done
 test "$(date -r $A/README.md +%Y)" = 2001 || fail "an unchanged file was rewritten"
