@@ -48,7 +48,7 @@
 #include "ringleds.h"
 
 #ifndef TFX_VERSION
-#define TFX_VERSION "0.6.2"
+#define TFX_VERSION "0.7.0"
 #endif
 #define W SCREEN_W
 #define H SCREEN_H
