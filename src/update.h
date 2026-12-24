@@ -10,7 +10,7 @@
 #include <stddef.h>
 
 #ifndef TFX_VERSION
-#define TFX_VERSION "0.6.0"
+#define TFX_VERSION "0.6.2"
 #endif
 #define UPD_REPO "sydilaxe/Trimui-Trimfx-dev"
 /* the release file, and the folder its zip holds the app in */

@@ -12,7 +12,7 @@ USB in -> TONE -> MOD -> DELAY -> REVERB -> USB out
                                      reverse...)
 ```
 
-**Latest release:** [v0.6.0](../../releases/tag/v0.6.0) · [all releases](../../releases).
+**Latest release:** [v0.6.2](../../releases/tag/v0.6.2) · [all releases](../../releases).
 Each release has this manual as a PDF, `TrimFX-manual.pdf`.
 
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)
@@ -501,7 +501,8 @@ fails or is damaged changes nothing. `TFX_UPDATE=0` in `launch.sh` turns the che
 ## Releasing
 
 CI (`.github/workflows/build.yml`) builds the MustardOS package and runs the tests on every push.
-To publish a release, push a tag:
+To publish a release, set the new version in `TFX_VERSION` (`src/main.c` and `src/update.h`) and in the
+**Latest release** line at the top, merge that, then push a tag:
 
 ```bash
 git tag v0.3.2
@@ -510,7 +511,7 @@ git push origin v0.3.2
 
 or run **Actions > build > Run workflow** with the tag in `release_tag`, or create a release on the
 website. The tag must look like `v1.2.3`. The release is built as that version (`make VERSION=1.2.3`),
-which the app compares with newer release tags, so there's no need to bump the source first. CI checks
+which the app compares with newer release tags. CI stops a release whose tag isn't the source's version, then checks
 the package (aarch64, glibc 2.28 or older, the files inside, the version) and publishes a full release
 marked Latest (the updater reads GitHub's latest release, which skips pre-releases), with
 `TrimFX-mustardos.muxapp`, its SHA-256, the PDF manual, and `.github/release-notes.md` as the notes. Running again for
@@ -524,9 +525,8 @@ For releases to reach installed copies, keep three things the same:
 
 `make update-test` (CI runs it) installs a fake release over a test folder, end to end.
 
-`TFX_VERSION` in `src/main.c` is only the version of untagged builds; keep it, and the **Latest
-release** line at the top, at the latest release so local builds don't offer an update to themselves
-(CI checks the two match).
+`TFX_VERSION` is also the version of untagged builds: behind the latest release, a local build would offer an
+update to itself. So CI fails when it differs from the **Latest release** line, or is behind the newest tag.
 
 ## Credits and licence
 
