@@ -5,7 +5,10 @@
  *
  * The audio thread puts its frames in a ring (no locks, no waiting); a thread of the recorder's own writes them, and keeps
  * the file's lengths right as it goes, so one cut short by the battery still plays. No file is ever written over. One
- * recording at a time. From HI5. */
+ * recording at a time. From HI5.
+ *
+ * An app with lanes can have them recorded too: wr_tracks before wr_start, and wr_push_tracks for wr_push. Each is a mono
+ * file beside the mix's (<NAME>_nnn_<TRACK>.wav), the same length, so they line up in a DAW. */
 #include <stdint.h>
 
 enum { WR_OFF, WR_ARMED, WR_ON, WR_ENDING };
@@ -22,5 +25,15 @@ void wr_close(void); /* at quit: ends one, and waits for its file */
 
 /* from the audio thread: frames of the mix, the music's place after them, and how far it goes in a frame (0: stopped) */
 void wr_push(const int16_t *pcm, int frames, int rate, double pos, double per_frame);
+
+/* the tracks. Which ones the next recording has, by name (a file's: letters, digits, '-'); n 0: the mix alone, as it
+ * starts. The names are copied */
+#define WR_TRACKS 8
+void wr_tracks(const char *const *name, int n);
+/* from the audio thread: how many the one under way has, 0 when there is none (the lanes needn't be made then) */
+int wr_track_count(void);
+/* wr_push, with the lanes: float, full scale 1, `stride` to a frame, the first ones the tracks in their order (NULL, or
+ * too few of them: silence) */
+void wr_push_tracks(const int16_t *pcm, const float *trk, int stride, int frames, int rate, double pos, double per_frame);
 
 #endif
