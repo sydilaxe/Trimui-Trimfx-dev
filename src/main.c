@@ -391,7 +391,7 @@ static void undo_now_at(int key, Uint32 ms)
     static Board b;
     board_get(&b);
     if (!memcmp(&kept, &b, offsetof(Board, slot))) b = kept;
-    undo_note(&kept, &b, key, ms);
+    undo_note(&kept, &b, key, 0, ms);
 }
 static void undo_now(int key) { undo_now_at(key, SDL_GetTicks()); }
 
@@ -438,7 +438,7 @@ static void undo_go(int dir)
     char s[80];
     board_get(&was);
     b = was;
-    if (!undo_step(dir, &b)) { toast(dir < 0 ? "NOTHING TO UNDO" : "NOTHING TO REDO"); return; }
+    if (undo_step(dir, &b) < 0) { toast(dir < 0 ? "NOTHING TO UNDO" : "NOTHING TO REDO"); return; }
     board_set(&b);
     change_name(&was, &b, s, sizeof s);
     toast("%s: %s", dir < 0 ? "UNDONE" : "REDONE", s);
@@ -3158,6 +3158,13 @@ static void nav_undo(void)
     nav_combo(BI_L1); nav_check("five turns of a knob undone as one, and named", board_same(&a) && strstr(toast_msg, "UNDONE: DELAY FEEDBACK"));
     nav_check("... R2 was no algorithm step, L1 no page", base.m[M_DELAY].algo == algo && col == COL_DELAY);
     nav_combo(BI_R1); nav_check("REDO", board_same(&b));
+    nav_combo(BI_L1);
+    float bpm = base.bpm; /* a tempo that is followed moves between two steps of the same turn */
+    nav_tap(BI_B), base.bpm = bpm + 7.f, nav_tap(BI_B);
+    nav_combo(BI_L1); nav_check("a followed tempo is no part of a turn: UNDO leaves it", base.bpm == bpm + 7.f && strstr(toast_msg, "UNDONE: DELAY FEEDBACK"));
+    base.bpm = bpm; nav_check("... and takes the turn back", board_same(&a));
+    for (int i = 0; i < 5; i++) nav_tap(BI_B);
+    nav_check("... as it was", board_same(&b));
     nav_combo(BI_R1); nav_check("... no further", board_same(&b) && strstr(toast_msg, "NOTHING TO REDO"));
     nav_tap(BI_A); nav_tap(BI_A); nav_tap(BI_A);
     nav_combo(BI_L1); nav_combo(BI_L1); nav_check("the footswitch: a press at a time", base.m[M_DELAY].bypass == !b.now.patch.m[M_DELAY].bypass);
@@ -3185,7 +3192,7 @@ static void nav_undo(void)
     for (int i = 0; i < 40; i++) nav_tap(BI_A);
     int n = 0;
     static Board u;
-    for (board_get(&u); undo_step(-1, &u); n++) { }
+    for (board_get(&u); undo_step(-1, &u) >= 0; n++) { }
     nav_check("32 changes kept", n == 32);
     undo_reset();
 
