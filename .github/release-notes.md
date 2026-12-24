@@ -11,6 +11,30 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt`, `routing.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**New in 0.8: undo, A/B and recording**
+- **R2 + L1 / R1**: undo / redo, the last 32 changes, each one named. FREEZE and HOLD are played, so it leaves them alone, and a
+  tempo TrimFX is following too.
+- **R2 + Y**: A/B, over to a second board and back. **R2 + A** makes the other the same as this one.
+- **R2 + START** records what goes out to `rec/TrimFX_001.wav` and on, and ends it.
+- R2 on its own still picks the next algorithm, now as you let go.
+
+**New in 0.8: SPECTRAL, LOOP, and throws while held**
+- **SPECTRAL**, a tenth MOD algorithm, on 1024 bands of the sound: BLUR melts chords into each other, RIPPLE and SPEED sweep
+  waves through them, THIN keeps the tones or the noise. It comes out 43 ms late.
+- **MASTER > LOOP** sends the end of the effects back into TONE, up to sustaining itself (CHAIN routing only).
+- **R2 + D-pad, held**: left a delay throw, right a reverb throw, up a build, down a drop. The board itself isn't changed.
+- **Hold A**: the pedal is on (or off) only until you let go. A tap works as before.
+- **Y on MASTER > PRESET** (or on SAVE / LOAD in SETUP) names the preset.
+- The throws are on the MIDI template. A `midimap.txt` you already have keeps its own mappings: load the template again, or
+  learn them.
+
+**Also in 0.8**
+- **BRICK AUDIO** on the audio pop-up: one Brick plays into another over USB. SEND plays this app into every Brick listening;
+  LISTEN makes the other Brick this one's input. It needs a powered hub, and hasn't been tried on two Bricks yet.
+- **IPAD USB** also has 4 and 8 channels each way (RECORD 4 CH / 8 CH, SAMPLE 4 CH / 8 CH).
+- L2 no longer changes the algorithm while you assign it in MIDI LEARN, or behind the audio pop-up or the update prompt.
+- The updater is now the one every sydilaxe app shares. It takes over from the update after this one.
+
 **New in 0.7: MOTION, movement without hands**
 - **Three modulators** (F1 on MASTER, then L1), each moving up to two settings: waves, RANDOM, DRIFT, an eight-step
   PATTERN, or FOLLOW INPUT (how loud you play). They run on the tempo, on a MIDI clock that leads, or free.

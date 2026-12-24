@@ -51,7 +51,7 @@
 #include "wavrec.h"
 
 #ifndef TFX_VERSION
-#define TFX_VERSION "0.7.0"
+#define TFX_VERSION "0.8.0"
 #endif
 #define W SCREEN_W
 #define H SCREEN_H
