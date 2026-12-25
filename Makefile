@@ -18,7 +18,7 @@ CPU      := cortex_a53
 APP      := trimfx
 NAME     := TrimFX
 SDL_INC  := third_party/SDL2-2.30.9-headers
-VERSION  ?= $(shell sed -n 's/^\#define TFX_VERSION "\([^"]*\)".*/\1/p' src/main.c)
+VERSION  ?= $(shell sed -n 's/^\#define TFX_VERSION "\([^"]*\)".*/\1/p' src/update.h)
 DSP      := src/engine.c src/tone.c src/modu.c src/spectra.c src/delay.c src/verb.c src/bloom.c src/midiverb2.c src/motion.c src/master/master.c
 # lib/brickio: USB audio and MIDI for the TrimUI apps, shared (see lib/brickio/README.md)
 BRICKIO  := lib/brickio/usbaudio.c lib/brickio/aring.c lib/brickio/duplex.c lib/brickio/midi.c \

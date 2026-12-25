@@ -34,19 +34,19 @@ jobs:
           t=$(printf '%s' "$RELEASE_TAG" | tr -d '[:space:]'); t=${t#[vV]}
           if [ -n "$t" ]; then
             [ "$t" = "$v" ] ||
-              { echo "::error::the release tag is v$t but the source is v$v: set TFX_VERSION (src/main.c, src/update.h) and README.md's Latest release line to $t, then release again"; exit 1; }
+              { echo "::error::the release tag is v$t but the source is v$v: set TFX_VERSION (src/update.h) and README.md's Latest release line to $t, then release again"; exit 1; }
           else
             tags=$(git ls-remote --tags --refs origin)
             n=$(printf '%s\n' "$tags" | sed -n 's|.*refs/tags/v\([0-9][0-9.]*\)$|\1|p' | sort -V | tail -n 1)
             [ "$(printf '%s\n%s\n' "$n" "$v" | sort -V | tail -n 1)" = "$v" ] ||
-              { echo "::error::v$n is released but the source is still v$v: set TFX_VERSION (src/main.c, src/update.h) and README.md's Latest release line to $n"; exit 1; }
+              { echo "::error::v$n is released but the source is still v$v: set TFX_VERSION (src/update.h) and README.md's Latest release line to $n"; exit 1; }
           fi
       - name: Build
         run: |
           pip install ziglang==0.14.1
           for s in Apps/TrimFX/launch.sh mustardos/*.sh; do sh -n "$s"; done
           # a release is built as the tag's version (v0.3.0 -> 0.3.0), which the app compares
-          # with the latest release's tag to offer updates; otherwise TFX_VERSION in src/main.c
+          # with the latest release's tag to offer updates; otherwise TFX_VERSION in src/update.h
           # (a tag typed as V0.5.0, 0.5.0 or with spaces around it is taken as v0.5.0)
           if [ -n "$RELEASE_TAG" ]; then
             v=$(printf '%s' "$RELEASE_TAG" | tr -d '[:space:]'); v=${v#[vV]}

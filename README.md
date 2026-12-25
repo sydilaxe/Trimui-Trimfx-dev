@@ -12,7 +12,7 @@ USB in -> TONE -> MOD -> DELAY -> REVERB -> USB out
                                      reverse...)
 ```
 
-**Latest release:** [v0.8.0](../../releases/tag/v0.8.0) · [all releases](../../releases).
+**Latest release:** [v0.8.1](../../releases/tag/v0.8.1) · [all releases](../../releases).
 Each release has this manual as a PDF, `TrimFX-manual.pdf`.
 
 ![The pedalboard: four pedals, the MASTER strip and the selected pedal's X/Y pads](docs/screen-board.png)
@@ -593,7 +593,7 @@ fails or is damaged changes nothing. `TFX_UPDATE=0` in `launch.sh` turns the che
 ## Releasing
 
 CI (`.github/workflows/build.yml`) builds the MustardOS package and runs the tests on every push.
-To publish a release, set the new version in `TFX_VERSION` (`src/main.c` and `src/update.h`) and in the
+To publish a release, set the new version in `TFX_VERSION` (`src/update.h`) and in the
 **Latest release** line at the top, merge that, then push a tag:
 
 ```bash

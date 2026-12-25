@@ -11,6 +11,13 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt`, `routing.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**Fixed in 0.8.1**
+- **Faders 6 and 7 of the nanoKONTROL Studio template were swapped**: CC 36 is DRY and CC 37 is OUT now, as the template and the
+  manual say. If you had learned a control before, your own `midimap.txt` is
+  kept as it is: SETUP > MIDI MAP (A) puts the template back in its place.
+- **Fewer dropouts on some USB interfaces**: one that asks for more sound than it sends (a 1010music bluebox, for one) no longer
+  runs the output dry (BrickIO 0.9.7).
+
 **New in 0.8: undo, A/B and recording**
 - **R2 + L1 / R1**: undo / redo, the last 32 changes, each one named. FREEZE and HOLD are played, so it leaves them alone, and a
   tempo TrimFX is following too.
