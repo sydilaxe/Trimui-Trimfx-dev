@@ -269,13 +269,22 @@ static void jump_found(float size, float typ)
     }
 }
 
+static float g_now = 1.f, g_step;
+static int g_left;
+void perf_audio_gain(float g0, float g1, int frames)
+{
+    g_now = g0, g_step = frames > 0 ? (g1 - g0) / (float)frames : 0.f, g_left = frames;
+}
+
 void perf_audio_output(const int16_t *s, int frames)
 {
     float pk = j_pk;
     for (int i = 0; i < frames; i++) {
         float d = 0.f; /* the sharper channel's turn */
+        const float g = g_left > 0 ? g_now : 1.f;
+        if (g_left > 0) g_now += g_step, g_left--;
         for (int c = 0; c < 2; c++) {
-            float x = s[i * 2 + c] / 32768.f;
+            float x = s[i * 2 + c] / 32768.f * g;
             float dc = fabsf(x - 2.f * j_prev[c][1] + j_prev[c][0]);
             j_prev[c][0] = j_prev[c][1], j_prev[c][1] = x;
             if (dc > d)

@@ -50,5 +50,7 @@ void kd_forget(void);
  * card by mmap when it converts the format), -1 not known (the playback not open, not a USB card). why:
  * one line saying which. Read once the playback has started: hw_params says how it's written. New in 0.6.1 */
 int kd_lowlat(int card, char *why, int n);
+/* the driver a card is on now ("snd-usb-audio", "snd-usb-audio-bk"), or 0 and d empty: no such card. New in 0.9.9 */
+int kd_card_driver(int card, char *d, int n);
 /* the tests' stand-in for / (NULL on the Brick) */
 void kd_root(const char *root);

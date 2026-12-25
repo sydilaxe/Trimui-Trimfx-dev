@@ -312,6 +312,11 @@ static void from_float(const float *src, int fmt, void *dst, size_t n)
  * (it would be latency, for good). Some is there after most reads anyway, by where the packets fall (a period of 64
  * from packets of 48: none, 16 or 32), and the output holds that much less then, on time or not: the most there was
  * over the last 8 periods is left out. A whole period waiting is an app catching up, not the packets' doing.
+ * A quarter of a period is less than one USB transfer at 64 frames: the built-in driver takes up to 1 ms at once, and
+ * when the drift brought that from just after the write to just before it, the output was dry in one step (an
+ * MCHStreamer, five minutes in). So where the least has been seen to fall by a quarter of a period from the most it
+ * was, 1 ms is kept, and a quarter of a period more is put back (0.9.9). One that holds steady is left as it is, low
+ * or not: that would be latency for nothing.
  * With an input only: without one, the output's own pace is the loop's */
 #define LEAST_N 8
 static int least_n, spare_n, topping;
@@ -321,12 +326,20 @@ static float *last2;                  /* the last two frames before it */
 static int half, longer;              /* the first of two is played, the second to come; this period: the first (1), the second (2) */
 static int queued;                     /* the driver's transfers count as held: the newer one's low-latency playback (queue_counts) */
 static int low, enough;                /* lengthen below the one, until the other */
+static int tlow, tenough;              /* ... on one that has been seen to take more than it sends */
+static int taker;
+static sframes most;                   /* the most the hold's least has been, over 8 periods */
 static atomic_uint added;             /* frames put in, all told */
 static void hold_reset(void)
 {
     const int rate = cfg.rate ? (int)cfg.rate : 48000;
     low = queued ? rate / 400 : frames / 4, enough = queued ? rate * 7 / 2000 : frames / 2;
-    least_n = 0, spare_n = 0, topping = 0, half = 0, spare = 0;
+    /* (a write needs room for the period: never more than half of what's left beside it) */
+    const int room = (periods - 1) * frames;
+    tlow = rate / 1000 < room / 2 ? rate / 1000 : room / 2, tenough = tlow + frames / 4;
+    if (queued || tlow < low) tlow = low;
+    if (queued || tenough < enough) tenough = enough;
+    least_n = 0, spare_n = 0, topping = 0, half = 0, spare = 0, taker = 0, most = 0;
 }
 
 /* the output's hold before this write (left), with the input waiting (more): what the hold comes to, 0 or less when it's
@@ -342,9 +355,11 @@ static sframes hold_watch(sframes left, sframes more)
     if (more - was >= frames) return left > 0 ? left : 1; /* a period waiting and more: catching up, judged after it */
     left += more > was ? more - was : 0;
     if (!least_n || left < least) least = left;
-    if (left < low) topping = 1; /* (at once: it can go in a few periods) */
+    if (left < tlow && most - left >= frames / 4) taker = 1;
+    if (left < (taker ? tlow : low)) topping = 1; /* (at once: it can go in a few periods) */
     if (held >= 0 && ++least_n >= LEAST_N) {
-        if (least >= enough) topping = 0;
+        if (least >= (taker ? tenough : enough)) topping = 0;
+        if (least > most) most = least;
         least_n = 0;
     }
     return left;

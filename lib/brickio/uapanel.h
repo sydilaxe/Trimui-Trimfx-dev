@@ -8,16 +8,18 @@
  *   CLOCK               the interface's clock source, where it has more than one (the MCHStreamer: its own, or
  *                       its ADAT input's), kept for it; shown NOT LOCKED when the source has no signal (0.7.2)
  *   BUFFER              AUTO or 32 .. 2048 frames: the latency, kept for each interface
+ *   the app's own rows  under its own heading, or a thin line when that is only its name (RadioScan: its live input's
+ *                       hum filter, gate ...); a fold row (a one-press preset such as MULTICHANNEL: OFF / STEMS / MIX
+ *                       ONLY) hides the detail rows under it until A opens them (0.7.3)
+ *   MORE                A: a page of the rows set once and left (B: back):
  *   LATENCY             A: the round trip measured, with a cable from the output to the input
  *   AUDIO MODE          the processor at full speed, interrupts off the audio cores (tune.h): off now, on from
  *                       the next start
  *   DRIVER              the newer USB audio driver or the kernel's own (kdrv.h), from the next start
  *   WI-FI               on / off, where the audio mode may turn it off (not an app that keeps it)
- *   the app's own rows  under its own heading (RadioScan: its live input's hum filter, gate ...); a fold row
- *                       (a one-press preset such as MULTICHANNEL: OFF / STEMS / MIX ONLY) hides the detail rows
- *                       under it until A opens them (0.7.3)
- * and below them what runs: the path, the hardware's format and period, the latency (estimated or measured),
- * dropouts, underruns, real-time priority.
+ * and below them how it runs, in one line; on MORE's page in full: the path, the hardware's format and period, the
+ * latency (estimated or measured), dropouts, underruns, real-time priority. The first page is kept to what fits without
+ * scrolling: a new row of brickio's goes there only if it's changed while playing.
  *
  * Nothing of the app's drawing: it gives two functions (fill a rectangle, draw a line of text in its own font)
  * and its colours, and the pop-up lays itself out in the area it's given. Nothing of its input either: the app
@@ -53,6 +55,7 @@ typedef struct {
  * detail row with no fold row above it is always shown. Folded, each time the rows are set (a new pointer) */
 #define UAP_ROW_FOLD 1u
 #define UAP_ROW_DETAIL 2u
+#define UAP_ROW_GAP 4u /* a thin line above the row, to group the app's rows */
 
 /* A one-press preset for a fold row: left / right step through the presets, each applied at once (apply sets the
  * app's detail rows); which says which preset the detail rows match now, -1 for none (shown as CUSTOM, and the
@@ -93,7 +96,7 @@ int uap_is_open(void);
 void uap_open(int on);
 void uap_toggle(void); /* an app's own combo as well (HI5: R2 + SELECT): opens it, or closes it */
 /* while open: every button is the pop-up's (1). Up / down a row, left / right (or Y / X) changes it, A presses
- * it; B or MENU closes it */
+ * it; B or MENU closes it (B on MORE's page: back) */
 int uap_button(int b);
 /* the box, centred in the area (x, y, w, h) */
 void uap_draw(const UapDraw *d, int x, int y, int w, int h);

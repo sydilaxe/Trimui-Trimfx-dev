@@ -292,6 +292,38 @@ static inline int uad_usbdir(int card, char *dir, size_t n)
     return 1;
 }
 
+/* 1 if raw descriptors are of an interface whose output takes its clock from its input, Roland's way: a vendor-specific
+ * streaming interface with an isochronous input marked implicit feedback. Linux 4.9's own driver starts the output
+ * only once the input sends, and these send only once the output plays: neither ever starts, and the input can't be
+ * set up beside the output (EBUSY). 5.15's driver sends first (playback_first). vendor: the USB vendor. New in 0.9.10 */
+static inline int uad_roland_clock_raw(const uint8_t *raw, size_t len, unsigned vendor)
+{
+    if (!raw || vendor != 0x0582) return 0;
+    int in = 0;
+    for (size_t p = 0; p + 2 <= len && raw[p] >= 2 && p + raw[p] <= len; p += raw[p]) {
+        const uint8_t *q = raw + p;
+        if (q[1] == 4 && q[0] >= 9) in = q[5] == 0xff && (q[6] == 2 || q[7] == 2);
+        else if (in && q[1] == 5 && q[0] >= 7 && (q[2] & 0x80) && (q[3] & 3) == 1 && (q[3] & 0x30) == 0x20) return 1;
+    }
+    return 0;
+}
+
+static inline int uad_roland_clock(int card)
+{
+    char dir[PATH_MAX], p[PATH_MAX + 16], t[16];
+    if (!uad_usbdir(card, dir, sizeof dir)) return 0;
+    snprintf(p, sizeof p, "%s/idVendor", dir);
+    if (uad_read_file(p, t, sizeof t) <= 0) return 0;
+    unsigned v = (unsigned)strtoul(t, NULL, 16);
+    snprintf(p, sizeof p, "%s/descriptors", dir);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    uint8_t raw[4096];
+    size_t n = fread(raw, 1, sizeof raw, f);
+    fclose(f);
+    return uad_roland_clock_raw(raw, n, v);
+}
+
 /* ---------------------------------------------------------------- USB configurations */
 static inline int uad_parse_configs(const uint8_t *raw, size_t len, UadCfg *c, int max)
 {
