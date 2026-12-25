@@ -2931,6 +2931,16 @@ static void present(void)
     if (frames == 10 + 75 && getenv("TFX_SCREEN_WAKE")) make_screen(1);
 }
 
+/* the loading screen, until the first frame of the app */
+static void draw_loading(void)
+{
+    gfx_clear(C_BG);
+    int w = gfx_text_w("TRIMFX", FONT_LARGE), x = (W - w) / 2, h = gfx_font_h(FONT_LARGE);
+    for (int m = 0; m < NMOD; m++) gfx_fill(x - 40 + m * 7, 340, 5, h, MODCOL[m]); /* the four modules */
+    gfx_text(x, 340, "TRIMFX", C_TEXT, FONT_LARGE);
+    text_c(W / 2, 430, "LOADING...", C_DIM, FONT_SMALL);
+}
+
 /* ================================================================ the scripted tour (desktop screenshots) */
 static void shot(const char *base_path, const char *tag)
 {
@@ -2942,6 +2952,7 @@ static void shot(const char *base_path, const char *tag)
 static void tour(const char *path)
 {
     Patch keep = base;
+    draw_loading(), shot(path, "loading");
     patch_factory(&base, 2);
     uar_fill_chain(&routing, NMOD); /* whatever routing.txt says here */
     snprintf(patch_name, sizeof patch_name, "PS RITUAL");
@@ -3444,6 +3455,21 @@ int main(int argc, char **argv)
     if (env_int("TFX_MLOCK", 1) && mlockall(MCL_CURRENT | MCL_FUTURE) != 0) perf_log("START", "could not lock memory");
     const char *shot_path = getenv("TFX_SHOT");
 
+    /* the window before the engine, whose memory takes a moment: the loading screen meanwhile */
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK) < 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_ShowCursor(SDL_DISABLE);
+    win = SDL_CreateWindow("TrimFX", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H,
+                           SDL_WINDOW_SHOWN | (env_int("TFX_WINDOWED", 0) || shot_path ? 0 : SDL_WINDOW_FULLSCREEN));
+    surf = SDL_CreateRGBSurface(0, W, H, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0);
+    if (!win || !surf) { fprintf(stderr, "screen: %s\n", SDL_GetError()); return 1; }
+    gfx_target((uint32_t *)surf->pixels);
+    make_screen(1);
+    if (!shot_path) draw_loading(), present();
+
     eng = engine_new();
     if (!eng) { fprintf(stderr, "out of memory\n"); return 1; }
     if (engine_set_async(eng, 1) != 0) perf_log("START", "no helper thread: algorithm changes clear their memory in the audio thread");
@@ -3469,18 +3495,6 @@ int main(int argc, char **argv)
     if (upd_auto) upd_net_init();
     perf_log("UPDATE", "check %s (%s from %s)", upd_auto ? "on" : "off", update_asset(), tfx_release.repo);
 
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK) < 0) {
-        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        return 1;
-    }
-    SDL_ShowCursor(SDL_DISABLE);
-    win = SDL_CreateWindow("TrimFX", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H,
-                           SDL_WINDOW_SHOWN | (env_int("TFX_WINDOWED", 0) || shot_path ? 0 : SDL_WINDOW_FULLSCREEN));
-    surf = SDL_CreateRGBSurface(0, W, H, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0);
-    if (!win || !surf) { fprintf(stderr, "screen: %s\n", SDL_GetError()); return 1; }
-    gfx_target((uint32_t *)surf->pixels);
-    make_screen(1);
     if (getenv("TFX_NAVTEST")) {
         int rc = nav_test();
         engine_free(eng);
