@@ -50,9 +50,6 @@
 #include "undo.h"
 #include "wavrec.h"
 
-#ifndef TFX_VERSION
-#define TFX_VERSION "0.8.0"
-#endif
 #define W SCREEN_W
 #define H SCREEN_H
 
@@ -1505,7 +1502,8 @@ static void midimap_default(void)
 #define MAP(c, n, a, m, g) mtab[nmap++] = (MidiMap){c, 0, n, a, m, g}
     for (int k = 0; k < 8; k++) MAP(-1, 21 + k, MA_PARAM, MM_CHAN, k);           /* knobs 1-8 */
     for (int m = 0; m < NMOD; m++) MAP(-1, 31 + m, MA_MIX, m, 0);                /* faders 1-4 */
-    for (int k = 0; k < 4; k++) MAP(-1, 35 + k, MA_MASTER, 0, k);                /* faders 5-8: IN DRY OUT TEMPO */
+    MAP(-1, 35, MA_MASTER, 0, 0); MAP(-1, 36, MA_MASTER, 0, 2);                  /* faders 5-8: IN DRY */
+    MAP(-1, 37, MA_MASTER, 0, 1); MAP(-1, 38, MA_MASTER, 0, 3);                  /* OUT TEMPO */
     for (int m = 0; m < NMOD; m++) MAP(-1, 41 + m, MA_BYPASS, m, 0);             /* SOLO 1-4: footswitches */
     MAP(-1, 45, MA_FREEZE, 0, 0); MAP(-1, 46, MA_FREEZE, 0, 1);                  /* SOLO 5-6 */
     MAP(-1, 47, MA_STICK, 0, 2); MAP(-1, 48, MA_STICK, 0, 1);                    /* SOLO 7-8: HOLD, LATCH */
@@ -3117,6 +3115,13 @@ static void nav_files(void)
     nav_check("LEARN with the map full says so", nmap == MAXMAP && strstr(toast_msg, "FULL"));
     learn_on(0);
     midimap_default();
+    base.dry = 0.f, base.out_db = 0.f;
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 36, .val = 127});
+    nav_check("the template's fader 6 (CC 36) is DRY, not OUT", base.dry == 1.f && base.out_db == 0.f);
+    base.dry = 0.f;
+    midi_event(&(MidiEv){.type = MIDI_CC, .ch = 0, .num = 37, .val = 127});
+    nav_check("... and fader 7 (CC 37) OUT", base.out_db > 23.f && base.dry == 0.f);
+    base.out_db = 0.f;
 
     /* a folder that isn't there stands for a card that can't be written */
     snprintf(app_dir, sizeof app_dir, "%.480s/navtest/none", dir);
