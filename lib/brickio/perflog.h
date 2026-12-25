@@ -46,6 +46,9 @@ uint64_t perf_audio_begin(int frames);
 void perf_audio_end(uint64_t t0);
 /* audio thread, optional: the 16-bit stereo just made, for the JUMP check */
 void perf_audio_output(const int16_t *s, int frames);
+/* ... and before it, when the app fades what it plays after that (uar_follow's dip around a change of routing): the
+ * gain from g0 to g1 over the next `frames`. Without it a change made in the silence reads as a click. New in 0.9.9 */
+void perf_audio_gain(float g0, float g1, int frames);
 
 /* main thread */
 void perf_frame(uint64_t us);                     /* one screen frame took this long */

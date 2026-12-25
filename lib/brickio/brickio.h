@@ -2,8 +2,8 @@
 /* brickio: USB audio, MIDI and sync for the sydilaxe TrimUI apps. One include for all of it; or take the
  * modules one at a time (each .c needs only its own .h, but for usbaudio.c: aring, duplex, tune, kdrv, SDL2). */
 #pragma once
-#define BRICKIO_VERSION "0.9.7"
-#define BRICKIO_VERSION_NUM 902 /* major * 10000 + minor * 100 + patch */
+#define BRICKIO_VERSION "0.10.0"
+#define BRICKIO_VERSION_NUM 1000 /* major * 10000 + minor * 100 + patch */
 
 #include "aclock.h"   /* the audio clock: where the music is at the speaker, at any moment */
 #include "aring.h"    /* the input's ring between two callbacks: cushion, drift, resampling */
@@ -23,6 +23,8 @@
 #include "plat.h"     /* the firmware: MustardOS, NextUI or TrimUI OS; its Wi-Fi script and board */
 #include "blocktime.h" /* the time an audio block stands for: events on their own frame */
 #include "rtsys.h"    /* the system around the audio: memory locked, no deep idle, USB awake, its interrupt placed */
+#include "stepseq.h"  /* a lane of steps set by hand, with locks and conditions (audio thread safe) */
+#include "stepedit.h" /* the step editor: every lane's steps in a pop-up, the same in every app */
 #include "sync.h"     /* HI5S, the Wi-Fi sync: tempo, bar phase, transport over UDP */
 #include "uapanel.h"  /* the audio pop-up every app shares: hold MENU; devices, buffer, latency, audio mode, driver */
 #include "namepop.h"  /* the name pop-up: a sample's name on an on-screen keyboard, and the folder it goes in */

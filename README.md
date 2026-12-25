@@ -471,7 +471,7 @@ means TrimFX's output is hitting full scale: turn MASTER > OUT down. The top bar
 - the output thread (the effects) and the input thread each keep to a core of their own, the input
   at the higher priority so it never misses a period (`TFX_PIN=0` in `launch.sh` turns this off);
 - the audio threads run at real-time priority, and a device that stops is reopened;
-- the audio pop-up's **LATENCY** measures the true round trip: patch a cable from the interface's output
+- the audio pop-up's **LATENCY** (under its MORE row) measures the true round trip: patch a cable from the interface's output
   to its input and press A. The effects go quiet for about 2 s; the result shows on the pop-up and in the log.
 
 **The audio pop-up** (hold **MENU** anywhere, or A on **SETUP > AUDIO**) has the sound settings, the same
@@ -484,20 +484,22 @@ Y / X) change it, A runs it, B or MENU closes it:
   round trip). It matches a longer period if the interface has one, and grows a step if the output keeps
   running dry. **A keeps the buffer running now** (AUTO's, after it grew) as that interface's own, so the
   next start begins with one that works.
-- **LATENCY:** the round trip, with a cable (above).
-- **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from the
-  next start.
-- **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
+- **MORE:** A opens it, B goes back. It has what is set once, and the status in full:
+  - **LATENCY:** the round trip, with a cable (above).
+  - **AUDIO MODE:** the processor at full speed, interrupts off the audio cores: OFF at once, ON from
+    the next start.
+  - **DRIVER:** brickio's newer USB audio driver (NEW) or the kernel's own (BUILT-IN), from the next start.
 - **TRIMFX > ROUTING:** the routing preset (CHAIN, PER EFFECT, PARALLEL): left / right change it, A opens the
   full routing page (also on **MASTER > ROUTE**), below.
 
-Under the rows: the path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the latency, the
-dropouts and underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;
+Under the rows, one line says how it runs (OK or CHECK, the delay, the rate, the dropouts); MORE has all of it: the
+path (DUPLEX, DIRECT or SHARED), the format the hardware runs, the underruns, real-time on or not. Every choice is kept in `audio.txt` for the next time;
 `TFX_TUNE`, `TFX_DRIVER` and `TFX_BUFFER` in `launch.sh` still win. SETUP's **AUDIO** row shows the
 output and buffer, and the lines under SETUP still show the hardware and the counters.
 
 <!-- brickio popup-rows: this text is brickio's (docs/popup-rows.md), the same in every app; change it there -->
-**CLOCK, USB MIDI, IPAD USB and BRICK AUDIO** are rows of the audio pop-up that show only when they apply:
+**CLOCK, USB MIDI, IPAD USB and BRICK AUDIO** are rows of the audio pop-up that show only when they apply, the last
+three on the page its **MORE** row opens (A; B goes back):
 
 - **CLOCK**, for an interface with more than one clock source, such as the MCHStreamer: INTERNAL (its own) or ADAT
   (the clock on its ADAT input). **CLOCK ... NOT LOCKED** comes up when the chosen one has no signal: with ADAT, the

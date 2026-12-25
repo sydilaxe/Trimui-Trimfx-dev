@@ -267,16 +267,24 @@ static int implicit_fb(int card)
     return 0;
 }
 
+int kd_card_driver(int card, char *d, int n)
+{
+    char p[256], l[256];
+    d[0] = 0;
+    /* /sys/class/sound/cardN/device is its USB interface */
+    snprintf(p, sizeof p, "%s/sys/class/sound/card%d/device/driver", root, card);
+    const ssize_t k = card < 0 ? 0 : readlink(p, l, sizeof l - 1);
+    if (k <= 0) return 0;
+    l[k] = 0;
+    snprintf(d, (size_t)n, "%s", strrchr(l, '/') ? strrchr(l, '/') + 1 : l);
+    return 1;
+}
+
 int kd_lowlat(int card, char *why, int n)
 {
-    char p[256], l[256], acc[48] = "";
+    char p[256], l[256], d[64], acc[48] = "";
     why[0] = 0;
-    /* the card's driver: /sys/class/sound/cardN/device is its USB interface */
-    snprintf(p, sizeof p, "%s/sys/class/sound/card%d/device/driver", root, card);
-    ssize_t k = readlink(p, l, sizeof l - 1);
-    if (k <= 0) return -1;
-    l[k] = 0;
-    const char *d = strrchr(l, '/') ? strrchr(l, '/') + 1 : l;
+    if (!kd_card_driver(card, d, sizeof d)) return -1;
     if (strcmp(d, NEW)) {
         snprintf(why, (size_t)n, "card %d on %s: no low-latency playback (that's Linux 5.15's driver)", card, d);
         return 0;
