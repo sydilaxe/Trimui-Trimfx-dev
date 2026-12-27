@@ -11,6 +11,15 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt`, `routing.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**New in 0.8.2**
+- **The audio pop-up is one page** (hold MENU). What is set once, like LATENCY, AUDIO MODE and DRIVER, is on the page its **MORE** row
+  opens, with the status in full.
+- **The Roland E-4** goes to the newer USB audio driver by itself; it was silent on the built-in one. The switch by itself
+  hasn't been tried on an E-4 yet.
+- **An interface that stops answering no longer freezes the app.**
+- **Fewer needless buffer changes**: AUTO's buffer no longer grows because an interface was unplugged (BrickIO 0.10.0).
+- A loading screen while TrimFX starts.
+
 **Fixed in 0.8.1**
 - **Faders 6 and 7 of the nanoKONTROL Studio template were swapped**: CC 36 is DRY and CC 37 is OUT now, as the template and the
   manual say. If you had learned a control before, your own `midimap.txt` is
