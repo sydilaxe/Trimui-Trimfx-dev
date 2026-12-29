@@ -11,6 +11,10 @@ Copy `TrimFX-mustardos.muxapp` into the `ARCHIVE` folder of the first SD card, i
 version keeps your preset slots, `state.txt`, `midimap.txt`, `audio.txt`, `routing.txt` and the log. Installed copies
 also update themselves from here (**SETUP → UPDATES**).
 
+**Fixed in 0.8.3**
+- **TrimFX no longer takes its own output as its input** with no USB interface plugged in. It muted the speaker then, so this was heard only
+  with an output chosen by hand. Now there is no input, unless you choose one by name (BrickIO 0.10.2).
+
 **New in 0.8.2**
 - **The audio pop-up is one page** (hold MENU). What is set once, like LATENCY, AUDIO MODE and DRIVER, is on the page its **MORE** row
   opens, with the status in full.
