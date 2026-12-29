@@ -144,7 +144,7 @@ typedef struct {
     int duplex;                       /* the direct thread (duplex.c): one interface both ways, no cushion;
                                        * with no_input, the output alone (have_input 0) */
     int rate;                         /* frames a second */
-    int have_input;
+    int have_input;                   /* 0 with no interface that has one: the system's default is never opened */
     int rt;                           /* the audio threads: 1 real-time, -1 refused, 0 not yet */
     char hw_in[64], hw_out[64];       /* "S24_3LE 48000 Hz 2 ch, period 1024" */
     unsigned underruns, skips, dropouts, in_clips, out_clips, reopens;

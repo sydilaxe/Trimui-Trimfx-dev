@@ -10,6 +10,9 @@
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int wrapi(int v, int n) { return (v % n + n) % n; }
 
+static const char *down_name(const StepEdit *e) { return e->down ? e->down : "B"; }
+static const char *hold_name(const StepEdit *e) { return e->hold ? e->hold : "L2"; }
+
 static SqLane *lane_now(StepEdit *e)
 {
     e->sel = clampi(e->sel, 0, e->n - 1);
@@ -143,12 +146,12 @@ static void with_l2(StepEdit *e, SqLane *l, int b, int repeat, int pasted)
         if (repeat) return;
         memcpy(e->clip, l->lock[e->step], sizeof e->clip);
         e->clip_ok = 1;
-        say(e, "step %d's locks copied: L2+R1 pastes", e->step + 1);
+        say(e, "step %d's locks copied: %s+R1 pastes", e->step + 1, hold_name(e));
         return;
     case PN_R1: {
         if (repeat) return;
         if (!e->clip_ok) {
-            say(e, "nothing copied: L2+L1 copies a step's locks");
+            say(e, "nothing copied: %s+L1 copies a step's locks", hold_name(e));
             return;
         }
         /* only the locks this lane has: a stutter's x3 means nothing on a rhythm */
@@ -216,7 +219,7 @@ int ste_button(StepEdit *e, int b, unsigned mods, int repeat)
         int n = e->info[e->sel].nlocks;
         if (repeat || n < 1) break;
         e->lk = (clampi(e->lk, 0, n - 1) + 1) % n;
-        say(e, "X / B: %s", lock_now(e)->name);
+        say(e, "X / %s: %s", down_name(e), lock_now(e)->name);
         break;
     }
     case PN_R1:
@@ -341,11 +344,15 @@ void ste_draw(StepEdit *e, const UapDraw *d, int x, int y, int w, int h, int l2)
     ty += 2 * lh + pad / 2;
     if (l2) {
         put(d, tx, ty, "<> turn it  ^v longer / shorter  A even / steps", cols, d->dim);
-        put(d, tx, ty + lh, "Y clear its locks  L1 copy them  R1 paste (again: all)", cols, d->dim);
+        if (e->dice) snprintf(t, sizeof t, "Y clear locks  L1 copy  R1 paste (again: all)  %s dice", e->dice);
+        else snprintf(t, sizeof t, "Y clear its locks  L1 copy them  R1 paste (again: all)");
+        put(d, tx, ty + lh, t, cols, d->dim);
     } else {
-        put(d, tx, ty, k ? "A set  X/B change  SELECT which  Y dice  R1 tap  L1 erase" : "A set  Y dice  R1 tap  hold L1 erase", cols,
-            d->dim);
-        snprintf(t, sizeof t, "hold L2: turn, length, even, copy   %s close", e->close ? e->close : "B");
+        const char *dice = e->dice ? "" : "Y dice  ";
+        if (k) snprintf(t, sizeof t, "A set  X/%s change  SELECT which  %sR1 tap  L1 erase", down_name(e), dice);
+        else snprintf(t, sizeof t, "A set  %sR1 tap  hold L1 erase", dice);
+        put(d, tx, ty, t, cols, d->dim);
+        snprintf(t, sizeof t, "hold %s: turn, length, even, copy   %s close", hold_name(e), e->close ? e->close : "B");
         put(d, tx, ty + lh, t, cols, d->dim);
     }
 }

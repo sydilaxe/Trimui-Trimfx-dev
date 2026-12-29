@@ -1233,6 +1233,8 @@ static void open_out(const char *name)
     SDL_PauseAudioDevice(out_dev, 0);
 }
 
+/* name: the input's own, or NULL for none. Never the system's default: with no interface, PipeWire (MustardOS) makes
+ * that the monitor of its output, and the app hears itself (Columbia Street 0.13.0 on a Brick Pro: a feedback loop) */
 static void open_in(const char *name)
 {
     char keep[128];
@@ -1241,6 +1243,12 @@ static void open_in(const char *name)
     if (close_dev(&in_dev, in_name, 1)) snprintf(keep, sizeof keep, "%s", (name = pick(1)) ? name : ""), name = *keep ? keep : NULL;
     atomic_store_explicit(&have_in, 0, memory_order_release);
     atomic_store(&rt_in, 0);
+    if (!name) {
+        in_name[0] = 0, direct_in = 0;
+        atomic_store(&in_ch, 2);
+        lg("AUDIO", "in: none (no interface with an input; the system's default can be this app's own output)");
+        return;
+    }
     char rates[96];
     int pcm, ch = native_channels(name, 1, rates, sizeof rates, &pcm);
     if (ch > SDLCH) ch = SDLCH;
@@ -1250,15 +1258,14 @@ static void open_in(const char *name)
     direct_in = in_dev != 0;
     if (!in_dev) in_dev = SDL_OpenAudioDevice(name, 1, &want, &have, 0);
     if (!in_dev && ch != 2) want.channels = 2, ch = 2, in_dev = SDL_OpenAudioDevice(name, 1, &want, &have, 0);
-    if (!in_dev && name) name = NULL, want.channels = 2, ch = 2, in_dev = SDL_OpenAudioDevice(NULL, 1, &want, &have, 0);
-    if (!in_dev) { in_name[0] = 0; lg("AUDIO", "no input: %s", SDL_GetError()); return; }
-    snprintf(in_name, sizeof in_name, "%s", name ? name : "");
+    if (!in_dev) { in_name[0] = 0; lg("AUDIO", "no input: %s: %s", name, SDL_GetError()); return; }
+    snprintf(in_name, sizeof in_name, "%s", name);
     atomic_store(&in_ch, ch);
     atomic_store(&ring.ch, cfg.process_mc ? (ch < AR_MAXCH ? ch : AR_MAXCH) : 2); /* (every channel, or the pair) */
     ar_restart(&ring);
     in_pair_fit(ch);
     atomic_store(&in_block, have.samples > 0 ? have.samples : buffer);
-    lg("AUDIO", "in: %s, %d ch (pair %d), %d Hz, %d frames%s%s", name ? name : "default", ch, atomic_load(&in_pair) + 1, have.freq, have.samples,
+    lg("AUDIO", "in: %s, %d ch (pair %d), %d Hz, %d frames%s%s", name, ch, atomic_load(&in_pair) + 1, have.freq, have.samples,
        *rates ? ", rates " : "", rates);
     seen_w = open_w = atomic_load(&ring.w);
     last_in_check = SDL_GetTicks();

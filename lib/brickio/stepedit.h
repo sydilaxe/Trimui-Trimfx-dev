@@ -50,6 +50,9 @@ typedef struct {
     const SteLane *info;  /* n lanes */
     SqLane *lane;
     int n, max_len;       /* the longest a lane can be */
+    /* the app's own names for three buttons, for the hints and messages (NULL: "B", "L2", "Y"), where it passes others
+     * as PN_B, as PN_L2 held, and as PN_Y (then one pressed with `hold`: "SELECT") */
+    const char *down, *hold, *dice;
     /* a lane has changed (its steps or locks, its length, own, or off): take it into the engine, save.
      * STE_EVEN: own is now 0, and `on` still has the steps that were: the app sets it to its own pattern of as many */
     void (*changed)(int lane, int what, void *ud);
